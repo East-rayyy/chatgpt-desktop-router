@@ -1,0 +1,16 @@
+[Desktop Entry]
+# The Codex app's launcher entry with one line changed (Exec), so that the icon starts the app through the
+# router. It is installed as the user-level copy ~/.local/share/applications/chatgpt.desktop, which takes the
+# place of the app package's own /usr/share/applications/chatgpt.desktop for the icon, the menu and codex:// links.
+# Everything else is the app package's own entry as shipped with 26.1117.41037. To go back to the original,
+# delete the installed copy. The dock keeps its own pointer to the file it starts: see the README.
+# Before installing this, put the folder where you keep it on the Exec line below (the path to chatgpt-icon).
+Name=ChatGPT
+Comment=ChatGPT by OpenAI
+GenericName=AI assistant
+Exec=/path/to/chatgpt-desktop-lab/chatgpt-icon %U
+Icon=chatgpt
+Type=Application
+StartupNotify=true
+Categories=Utility;Development;
+MimeType=x-scheme-handler/codex;x-scheme-handler/http;x-scheme-handler/https;text/csv;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.presentationml.presentation;text/tab-separated-values;application/vnd.ms-excel;application/vnd.ms-excel.sheet.macroEnabled.12;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;

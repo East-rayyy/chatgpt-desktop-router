@@ -1,0 +1,1438 @@
+#!/usr/bin/env python3
+"""codex-relay: lets one Codex Desktop session draw on several accounts' allowances.
+
+The desktop app keeps its own sign-in for everything it does: conversations,
+settings, plugins and Remote Control. Only the model request is served under
+another account when the router picks one. A small HTTPS relay on this machine
+does that: the worker sends its backend traffic to the relay, and for a model
+request the relay replaces the sign-in with the chosen account's before passing
+the request on to OpenAI, unchanged otherwise.
+
+    codex-relay start | stop | restart | status | log | run
+
+How an account is chosen for each model request: the first account in the
+router's order that is signed in, whose sign-in was not refused lately, that has
+a recent reading of its allowance, is not at its limit and is under its cap. A
+model stream usually travels over a WebSocket, where a refusal cannot be undone
+once it reaches the app, so an account whose allowance is unknown or stale is
+not used. Readings come from OpenAI's own quota headers on each reply and, for
+WebSocket turns, from each account's worker every few minutes. Nothing is sent
+to an account at its limit, because OpenAI would then use paid credits. A
+refusal that is about the account (its limit, its sign-in, a transient server
+error) moves the request to the next account before anything reaches the app.
+When no account can take the request it goes out on the session's own sign-in.
+The app therefore only ever sees OpenAI's own answers; what changes is which
+account's allowance a model request is metered on.
+
+The app also asks, about every quarter of an hour, what allowance the session's
+own account has left, and it stops offering to send once that account is at its
+limit, whatever another account could still do. So that one question is carried
+like a model request: the account the router would choose answers it, and the
+app is shown that account's allowance. It is not counted as a model request.
+When no account can be chosen, the question goes out on the session's own
+sign-in and the app sees its own account, limit included.
+
+The worker adds its sign-in only to what it sends to OpenAI's own address, so its
+requests to OpenAI's Apps (the account's connectors) arrive at the relay without
+any and are refused there. Those, and only those, go out signed with the session's
+own sign-in, as they would have without the relay. A request that arrives with
+any sign-in of its own is left exactly as it came.
+
+The worker keeps one WebSocket for turn after turn, so the router's choice is
+made when that stream opens. Once a later reading says its account should no
+longer be used, the relay ends the stream at its next quiet moment; the worker
+opens a new one for its next request, as it does after any lost connection, and
+that request is routed anew. When no account has a current reading (after the
+machine slept, say), a request waits a few seconds for one instead of going out
+on the session's sign-in at once. The order and the caps in config.json may be
+changed while the relay runs; they apply from the next decision on.
+
+The router depends on two details of the installed app, and an app update may change
+either. The launcher tests a build offline before the app is routed through it. The
+relay has it do the same, every half hour, for the build the package feed offers,
+so that the answer is ready before that build is installed. The first check waits
+"update_watch_first_minutes" after the relay starts (5 by default), so that a relay
+started only to be stopped soon asks nothing; a check still running when the relay
+stops is ended with it. Nothing is installed. "update_watch": false in config.json
+turns that off.
+
+What it keeps: each account's sign-in file is read from that account's own Codex
+home, in memory, and only to sign that account's model requests. A request is
+only re-signed when it arrives with the session profile's own sign-in, so the
+relay cannot be used with any other credential. Nothing is logged but account
+names, statuses, durations and request paths reduced to their route words.
+
+State root: $CHATGPT_ROUTER_HOME or ~/.local/share/chatgpt-router
+  config.json     {"order": ["one", "two", "main"], "session_home": "~/.codex",
+                   "caps": {"one": 90}, "port": 8797, "update_watch_first_minutes": 5}
+  profiles/<name>/codex/auth.json   each account's own sign-in
+  relay/                            the relay's own certificate (this machine only)
+  relay-state.json                  what is known about each account's allowance
+  seed.json                         a reading noted by hand, applied once and then renamed
+  relay.jsonl                       one line per request, no content
+"""
+import argparse
+import base64
+import http.client
+import json
+import os
+import queue
+import re
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+MAIN = 'main'
+CODEX = '/usr/lib/chatgpt/resources/codex'
+LAUNCHER = Path(__file__).resolve().parent / 'chatgpt-router'
+MODEL_PATH = '/responses'
+USAGE_PATH = '/backend-api/wham/usage'   # the app's question about the session account's allowance
+APPS_PATH = '/backend-api/ps/mcp'   # OpenAI's Apps: the worker sends no sign-in for them at another address
+DEFAULTS = {'order': [], 'session_home': '~/.codex', 'caps': {}, 'port': 8797, 'cap_pct': 100,
+            'refresh_margin_hours': 12, 'upstream_host': 'chatgpt.com', 'upstream_port': 443,
+            'upstream_tls': True, 'probe_seconds': 240, 'stale_seconds': 900, 'refused_seconds': 600,
+            'update_watch': True, 'update_watch_minutes': 30, 'update_watch_first_minutes': 5}
+# Headers that describe only the connection between the app and the relay.
+DROPPED = ('host', 'connection', 'keep-alive', 'content-length', 'transfer-encoding', 'accept-encoding',
+           'proxy-connection', 'te', 'trailer', 'upgrade')
+SIGN_IN_HEADERS = ('authorization', 'chatgpt-account-id')
+LIMIT_CODES = ('usage_limit_reached', 'usage_not_included', 'rate_limit_exceeded')
+# Statuses that say nothing against the request itself, only against this account right now.
+MOVE_ON = (401, 403, 408, 409, 425, 429, 500, 502, 503, 504, 529)
+MAX_BODY = 64 * 1024 * 1024
+IDLE_SECONDS = 24 * 3600  # an established stream may sit unused this long before the relay drops it
+
+
+def state_root():
+    return Path(os.environ.get('CHATGPT_ROUTER_HOME') or Path.home() / '.local/share/chatgpt-router')
+
+
+def load_config():
+    config = dict(DEFAULTS)
+    path = state_root() / 'config.json'
+    if path.exists():
+        loaded = json.loads(path.read_text())
+        if not isinstance(loaded, dict):
+            raise ValueError(f'{path} must contain a JSON object')
+        config.update(loaded)
+    config['session_home'] = str(Path(config['session_home']).expanduser())
+    return config
+
+
+def codex_home(config, name):
+    return config['session_home'] if name == MAIN else str(state_root() / 'profiles' / name / 'codex')
+
+
+def read_sign_in(home):
+    """{'access', 'account', 'hours_left'} of a profile, or None. Kept in memory only."""
+    try:
+        tokens = json.loads((Path(home) / 'auth.json').read_text()).get('tokens') or {}
+    except (OSError, ValueError):
+        return None
+    access = tokens.get('access_token')
+    if not access or not tokens.get('account_id'):
+        return None
+    return {'access': access, 'account': tokens['account_id'], 'hours_left': hours_left(access)}
+
+
+def hours_left(token):
+    """Hours until a JWT expires; None when it is not a JWT or has no expiry."""
+    parts = token.split('.')
+    if len(parts) != 3:
+        return None
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + '=' * (-len(parts[1]) % 4)))
+        return (claims['exp'] - time.time()) / 3600
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def sign_in_usable(sign_in, margin_hours):
+    if sign_in is None:
+        return False
+    return sign_in['hours_left'] is None or sign_in['hours_left'] > margin_hours
+
+
+def ask_worker(home, method, params, seconds=30):
+    """Start a worker on one profile's Codex home, ask it one thing, stop it.
+
+    This is what the app does itself when it reads an account's allowance or
+    refreshes its sign-in. The reply message is returned, or None.
+    """
+    environment = dict(os.environ, CODEX_HOME=str(home))
+    environment.pop('CODEX_CA_CERTIFICATE', None)
+    try:
+        worker = subprocess.Popen([CODEX, 'app-server'], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    except OSError:
+        return None
+    lines = queue.Queue()
+
+    def read():
+        try:
+            for line in worker.stdout:
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put(None)
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        worker.stdin.write(json.dumps({'id': 0, 'method': 'initialize', 'params': {
+            'clientInfo': {'name': 'codex_relay', 'version': '0'}}}) + '\n')
+        worker.stdin.write('{"method":"initialized"}\n')
+        worker.stdin.write(json.dumps({'id': 1, 'method': method, 'params': params}) + '\n')
+        worker.stdin.flush()
+        reply, deadline = None, time.monotonic() + seconds
+        while reply is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                line = lines.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            # Only a response to our request counts: the worker also sends notices
+            # and its own requests, which may carry the same id.
+            if message.get('id') == 1 and 'method' not in message and ('result' in message or 'error' in message):
+                reply = message
+        return reply
+    except OSError:
+        return None
+    finally:
+        try:
+            worker.stdin.close()
+        except OSError:
+            pass
+        worker.terminate()
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait()
+        worker.stdout.close()  # a relay runs for weeks: nothing may be left open per question
+
+
+def refresh_through_worker(home):
+    """Ask the account's own worker to refresh its sign-in, as its app would."""
+    reply = ask_worker(home, 'account/read', {'refreshToken': True})
+    return bool(reply) and 'result' in reply
+
+
+def probe(home):
+    """An account's allowance, read by its own worker. None without a usable sign-in."""
+    if not (Path(home) / 'auth.json').exists():
+        return None
+    reply = ask_worker(home, 'account/rateLimits/read', {})
+    if not reply or 'error' in reply or not isinstance(reply.get('result'), dict):
+        return None
+    result, limits = reply['result'], reply['result'].get('rateLimits') or {}
+    # A plan may have more than one window (a weekly one, a shorter one). What is used is
+    # the fullest of them, and that is the one whose reset time matters.
+    readings = []
+    for window in (limits.get('primary') or {}, limits.get('secondary') or {}):
+        if type(window.get('usedPercent')) in (int, float) and 0 <= window['usedPercent'] <= 100:
+            readings.append((float(window['usedPercent']), window.get('resetsAt')))
+    if not readings:
+        return None
+    used, resets_at = max(readings, key=lambda reading: reading[0])
+    credits = limits.get('credits') or {}
+    free_resets = (result.get('rateLimitResetCredits') or {}).get('availableCount')
+    return {'used_pct': used, 'resets_at': resets_at, 'plan': limits.get('planType'),
+            'credits': credits.get('hasCredits') is True or credits.get('unlimited') is True,
+            'reset_credits': free_resets if type(free_resets) is int and free_resets >= 0 else 0,
+            'limit_reached': (used >= 100 or result.get('ordinaryUsageAllowed') is False
+                              or bool(limits.get('rateLimitReachedType'))),
+            'updated_at': time.time()}
+
+
+def _int(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def allowance_from_headers(headers, now):
+    """Allowance facts OpenAI puts on each model reply, for the account that was metered.
+
+    The fullest window counts, as in a reading from the worker. (The number of free
+    resets is not among these headers, so it is left out and a reading's value stays.)
+    """
+    values = {k.lower(): v for k, v in headers}
+    readings = []
+    for window in ('primary', 'secondary'):
+        try:
+            used = float(values.get(f'x-codex-{window}-used-percent'))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= used <= 100:
+            readings.append((used, _int(values.get(f'x-codex-{window}-reset-at'))))
+    if not readings:
+        return None
+    used, resets_at = max(readings, key=lambda reading: reading[0])
+    return {'used_pct': used, 'resets_at': resets_at, 'plan': values.get('x-codex-plan-type'),
+            'credits': values.get('x-codex-credits-has-credits') == 'True',
+            'limit_reached': False, 'updated_at': now}
+
+
+def is_limit_refusal(status, body, headers):
+    if status != 429:
+        return False
+    values = {k.lower(): v for k, v in headers}
+    if values.get('x-codex-limit-reached') in ('true', 'True'):
+        return True
+    try:
+        code = json.loads(body).get('error', {}).get('code')
+    except (ValueError, AttributeError):
+        return False
+    return code in LIMIT_CODES
+
+
+ROUTE_WORD = re.compile(r'[a-z][a-z-]*')
+
+
+def masked_path(path):
+    """A request path reduced to its route words, for the log.
+
+    A route word is lowercase letters and hyphens (codex, backend-api, wham). Every
+    other segment becomes <id>: identifiers carry digits, capitals, underscores or
+    dots (thread and file ids, workspaces, addresses). The query string goes as a
+    whole, since it carries whatever a request wanted to select.
+    """
+    return '/'.join(segment if not segment or ROUTE_WORD.fullmatch(segment) else '<id>'
+                    for segment in path.split('?')[0].split('/'))
+
+
+class Router:
+    """Which account serves the next model request, from what OpenAI said about each."""
+
+    # Settings in config.json that may change while the relay runs (with the shape they must have).
+    LIVE = {'order': list, 'caps': dict, 'cap_pct': (int, float), 'stale_seconds': (int, float),
+            'refused_seconds': (int, float), 'refresh_margin_hours': (int, float),
+            'update_watch': bool, 'update_watch_minutes': (int, float), 'update_watch_first_minutes': (int, float)}
+
+    def __init__(self, config, state_path, refreshed=None, prober=None):
+        self.config = config
+        self.state_path = Path(state_path)
+        self.lock = threading.Lock()
+        self.refreshing, self.probing = set(), set()
+        self.config_seen = None
+        self.seeding = threading.Lock()  # a note in seed.json is applied by one caller only
+        self.tell = None  # set by build(): one line for the log that is not about a request
+        self.refreshed = refreshed or refresh_through_worker
+        self.prober = prober or probe
+        try:
+            self.state = json.loads(self.state_path.read_text())
+        except (OSError, ValueError):
+            self.state = {'accounts': {}, 'requests': 0}
+        self.state.setdefault('accounts', {})
+        self.state.setdefault('requests', 0)
+
+    def save(self):
+        temporary = self.state_path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(self.state, indent=1))
+        temporary.replace(self.state_path)
+
+    def reload_config(self):
+        """Take in changes to the router's settings in config.json: order, caps and the like.
+
+        They apply from the next decision on. A file that is missing, half written or
+        not valid JSON changes nothing. For the settings in LIVE the file is the whole
+        truth: one it no longer names goes back to its default. The other settings
+        were given by whoever started the relay and stay as they are. This is also
+        where a reading noted by hand (seed.json) is looked for, once the settings
+        are in, so that a note is judged by the order as it now stands.
+        """
+        path = state_root() / 'config.json'
+        try:
+            if path.stat().st_mtime_ns != self.config_seen:
+                loaded = json.loads(path.read_text())
+                if isinstance(loaded, dict):
+                    with self.lock:
+                        for key, shape in self.LIVE.items():
+                            value = loaded.get(key)
+                            # a setting whose shape is bool takes a real true or false; the others reject booleans
+                            good = isinstance(value, bool) if shape is bool else \
+                                isinstance(value, shape) and not isinstance(value, bool)
+                            self.config[key] = value if good else DEFAULTS[key]
+                self.config_seen = path.stat().st_mtime_ns
+        except (OSError, ValueError):
+            pass  # missing, half written or not valid JSON: nothing changes, and it is tried again
+        self.note_seed()
+
+    def seedable(self, name):
+        """True when a reading noted by hand may name this account.
+
+        An account is named as config.json's order names it. "main" is the
+        session's own sign-in: its allowance is not read unless config asks
+        for it (probe_main), or a reading of it is already on record.
+        """
+        if name == MAIN:
+            return bool(self.config.get('probe_main')) or bool(self.state['accounts'].get(MAIN))
+        return name in self.config['order']
+
+    def note_seed(self):
+        """Apply one reading noted by hand in seed.json, then put the file aside.
+
+        The file is written by another tool, the way its `seed` command does: an
+        allowance reading nothing has reported yet. A valid one is recorded as
+        that account's current reading, through the same path as any other, and
+        the file renamed seed.done.json, so it applies at most once. One that is
+        not JSON, names no account in the order or gives no percentage from 0
+        to 100 is renamed seed.invalid.json and the log says why. Like any
+        reading it grows stale, and the account's own worker replaces it.
+        """
+        path = state_root() / 'seed.json'
+        with self.seeding:  # one note, one application: a second look must find it gone
+            try:
+                if not path.exists():
+                    return
+                text = path.read_text()
+            except OSError:
+                return  # missing again, or half written: the next look will have it
+            broken = False
+            try:
+                noted = json.loads(text)
+            except ValueError:
+                noted, broken = None, True
+            if broken:
+                why = 'not valid JSON'
+            elif not isinstance(noted, dict):
+                why = 'not a JSON object'
+            elif not isinstance(noted.get('name'), str) or not noted['name']:
+                why = 'no account named in it'
+            elif not self.seedable(noted['name']):
+                why = (f"{noted['name'][:40]} is not in the order" if noted['name'] != MAIN
+                       else 'main needs probe_main, or a reading already on record')
+            elif type(noted.get('used_pct')) not in (int, float) or not 0 <= noted['used_pct'] <= 100:
+                why = 'used_pct must be a number from 0 to 100'
+            elif noted.get('resets_at') is not None and type(noted['resets_at']) not in (int, float):
+                why = 'resets_at must be a number of seconds or null'
+            else:
+                why = None
+            if why is not None:
+                self.put_aside(path, 'seed.invalid.json')
+                if self.tell:
+                    self.tell(f'hand reading ignored: {why}')
+                return
+            name, used, resets = noted['name'], noted['used_pct'], noted['resets_at']
+            with self.lock:
+                account = self.state['accounts'].get(name) or {}
+                kept = {key: account[key] for key in ('plan', 'credits', 'reset_credits') if key in account}
+            self.remember(name, dict(kept, used_pct=float(used), resets_at=resets, limit_reached=used >= 100,
+                                      updated_at=time.time(), seeded=True))
+            self.put_aside(path, 'seed.done.json')
+            if self.tell:
+                self.tell(f'reading noted by hand: {name} {used:.0f}% used')
+
+    @staticmethod
+    def put_aside(path, name):
+        """Rename the note so it is not applied twice."""
+        try:
+            path.rename(path.with_name(name))
+        except OSError:
+            pass  # it stays and is applied again: better twice than lost
+
+    def await_reading(self, seconds=6.0):
+        """Accounts that can take a request, after a moment for readings that are due.
+
+        Used when none can. A reading that is missing or old, say after the machine
+        slept, is taken again now and the request waits briefly for it, so that it
+        does not go out on the session's own sign-in for being a few seconds early.
+        Nothing is waited for on behalf of an account that is at its limit or whose
+        sign-in was refused: its reading is already current.
+        """
+        names = [name for name in self.config['order'] if name != MAIN]
+        threads = [threading.Thread(target=self.refresh_one, args=(name,), kwargs={'soon': True}, daemon=True)
+                   for name in names]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and any(thread.is_alive() for thread in threads):
+            time.sleep(0.05)
+        return [name for name in names if self.eligible(name)]
+
+    def note_app_update(self, verdict):
+        """Keep what the last check of the next app build found, for the pill and the status.
+
+        Nothing is noted while no other build is on offer, so the pill stays quiet.
+        The state says when the last check ran; the log names a finding only while it
+        is new: the same build, verdict and reason are not named again.
+        """
+        offered = str(verdict.get('offered') or '')[:60] or None
+        update = {'offered': offered, 'ok': verdict.get('ok') if offered else None,
+                  'why': str(verdict.get('why') or '')[:160], 'at': time.time()}
+        with self.lock:
+            before = self.state.get('app_update') or {}
+            self.state['app_update'] = update
+            self.save()
+        same = (before.get('offered'), before.get('ok'), before.get('why')) == \
+            (offered, update['ok'], update['why'])
+        if offered and not same and self.tell:
+            self.tell(f"next app build {offered}: "
+                      + ('ok for routing' if update['ok'] is True else update['why'] or 'not tested'))
+
+    def eligible(self, name, now=None):
+        """True when this account is known, recently, to be able to take a request.
+
+        A model stream usually travels over a WebSocket, where a refusal cannot be
+        seen before the request is on its way. So an account whose allowance is
+        unknown or stale is not used: OpenAI would use paid credits once it is at
+        its limit.
+        """
+        now = now or time.time()
+        account = self.state['accounts'].get(name)
+        if not account:
+            return False
+        if now - account.get('refused_at', 0) < float(self.config.get('refused_seconds', 600)):
+            return False  # OpenAI refused this account's sign-in a moment ago
+        if now - account.get('updated_at', 0) > float(self.config.get('stale_seconds', 900)):
+            return False
+        cap = float((self.config.get('caps') or {}).get(name, self.config.get('cap_pct', 100)))
+        # Without a reading of its own, an account counts as fully used.
+        return not account.get('limit_reached', True) and float(account.get('used_pct', 100.0)) < min(cap, 100)
+
+    def remember(self, name, allowance):
+        with self.lock:
+            self.state['accounts'][name] = allowance
+            self.save()
+
+    def refresh_one(self, name, soon=False):
+        """Read one account's allowance with its own worker.
+
+        One worker at a time per account: two would work on the same files at once.
+        With `soon` (after a WebSocket turn) a reading that is moments old is enough.
+        """
+        with self.lock:
+            fresh = time.time() - (self.state['accounts'].get(name) or {}).get('updated_at', 0)
+            if name in self.probing or (soon and fresh < 30):
+                return
+            self.probing.add(name)
+        try:
+            allowance = self.prober(codex_home(self.config, name))
+        except Exception:  # one unreadable account must not stop the others
+            allowance = None
+        finally:
+            with self.lock:
+                self.probing.discard(name)
+        if allowance:
+            self.remember(name, allowance)
+
+    def probed(self):
+        """Profiles whose allowance the relay reads: the ranked accounts, and the
+        session's own when config.json says "probe_main" (that starts a worker on
+        the session's Codex home every few minutes, so it is never done unasked)."""
+        return [name for name in self.config['order'] if name != MAIN] + ([MAIN] if self.config.get('probe_main') else [])
+
+    def refresh_all(self):
+        """Read every account's allowance with its own worker, all at once."""
+        threads = [threading.Thread(target=self.refresh_one, args=(name,), daemon=True) for name in self.probed()]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    def refresh_soon(self, name):
+        threading.Thread(target=self.refresh_one, args=(name,), kwargs={'soon': True}, daemon=True).start()
+
+    def next_delay(self, seconds):
+        """Seconds to wait before the allowances are read again.
+
+        The usual interval, or at most thirty while a profile that is signed in has
+        no current reading: that one is overdue, not answered for later.
+        """
+        usual = max(1, int(self.config.get('probe_seconds', seconds)))
+        overdue = [name for name in self.probed() if (Path(codex_home(self.config, name)) / 'auth.json').exists()
+                   and time.time() - (self.state['accounts'].get(name) or {}).get('updated_at', 0)
+                   > float(self.config.get('stale_seconds', 900))]
+        return min(30, usual) if overdue else usual
+
+    def wait_between_refreshes(self, seconds, pause=time.sleep, step=2):
+        """Wait out the interval until the next reading, in short steps.
+
+        A reading noted by hand is looked for on each step, one file check, so
+        one is noticed within seconds even while the session is idle, instead
+        of at the next cycle. The interval itself keeps its meaning.
+        """
+        left = self.next_delay(seconds)
+        while left > 0:
+            pause(min(step, left))
+            left -= step
+            self.note_seed()
+
+    def start_refreshing(self, seconds, pause=time.sleep):
+        def loop():
+            while True:
+                self.reload_config()
+                self.refresh_all()
+                self.reload_config()
+                self.wait_between_refreshes(seconds, pause)
+        threading.Thread(target=loop, daemon=True).start()
+
+    def session_sign_in(self):
+        return read_sign_in(codex_home(self.config, MAIN))
+
+    def start_sign_in_refresh(self, name, home):
+        """One refresh per account at a time: two could overwrite each other's new sign-in."""
+        with self.lock:
+            if name in self.refreshing:
+                return
+            self.refreshing.add(name)
+
+        def refresh():
+            try:
+                self.refreshed(home)
+            finally:
+                with self.lock:
+                    self.refreshing.discard(name)
+        threading.Thread(target=refresh, daemon=True).start()
+
+    def token(self, name):
+        """(access token, account id) for an account that can sign now, else None."""
+        home = codex_home(self.config, name)
+        sign_in = read_sign_in(home)
+        if sign_in_usable(sign_in, float(self.config.get('refresh_margin_hours', 12))):
+            return sign_in['access'], sign_in['account']
+        if sign_in is not None:
+            self.start_sign_in_refresh(name, home)
+        return None
+
+    def candidates(self, model_path, bearer):
+        """Accounts, in order, that may take this request, and whether it may be re-signed."""
+        if not model_path or not bearer:
+            return [], False
+        session = self.session_sign_in()
+        if session is None or session['access'] != bearer:
+            return [], False  # not the session's own worker: pass it through untouched
+        self.reload_config()
+        with self.lock:
+            order = [name for name in self.config['order'] if name != MAIN]
+            return [name for name in order if self.eligible(name)], True
+
+    def observe(self, name, headers, status, now=None):
+        """Remember what a reply said about the account that served it."""
+        allowance = allowance_from_headers(headers, now or time.time())
+        with self.lock:
+            self.state['requests'] += 1
+            if status == 200 and allowance:
+                account = dict(self.state['accounts'].get(name) or {})
+                account.update(allowance)
+                account['limit_reached'] = account['used_pct'] >= 100
+                account.pop('refused_at', None)
+                self.state['accounts'][name] = account
+            self.state['last'] = {'account': name, 'status': status, 'at': now or time.time()}
+            self.save()
+
+    def note_allowance(self, name, headers, now=None):
+        """Remember what an allowance answer said about this account. Not a model request.
+
+        The app's allowance question is answered by the account that would serve, so an
+        answer that carries the quota headers refreshes that account's reading too: an
+        account that ran dry in the meantime is not chosen for the next request either.
+        """
+        allowance = allowance_from_headers(headers, now or time.time())
+        if not allowance:
+            return
+        with self.lock:
+            account = dict(self.state['accounts'].get(name) or {})
+            account.update(allowance)
+            account['limit_reached'] = account['used_pct'] >= 100
+            account.pop('refused_at', None)
+            self.state['accounts'][name] = account
+            self.save()
+
+    def after_answer(self, name, status, body, headers, now=None):
+        """Note a refusal. True when the request should move on to another account."""
+        stamp = now or time.time()
+        limit = is_limit_refusal(status, body, headers)
+        with self.lock:
+            if limit:
+                allowance = allowance_from_headers(headers, stamp) or {}
+                account = self.state['accounts'].setdefault(
+                    name, {'used_pct': 100.0, 'resets_at': None, 'plan': None, 'credits': None, 'updated_at': stamp})
+                account.update(limit_reached=True, used_pct=100.0, updated_at=stamp)
+                account.update({key: allowance[key] for key in ('resets_at', 'plan') if allowance.get(key)})
+            elif name != MAIN and status in (401, 403):
+                # Only the refusal is noted. Nothing is invented about its allowance:
+                # without a reading of its own the account stays unused (see eligible).
+                self.state['accounts'].setdefault(name, {})['refused_at'] = stamp
+            self.save()
+        if not limit and name != MAIN and status in (401, 403):
+            # Its sign-in was refused: have the account's own worker renew it.
+            self.start_sign_in_refresh(name, codex_home(self.config, name))
+        if name == MAIN:
+            return limit
+        return limit or status in MOVE_ON
+
+    def served_on_socket(self, name, now=None):
+        """Count a turn carried over a WebSocket, which carries no quota headers."""
+        with self.lock:
+            self.state['requests'] += 1
+            self.state['last'] = {'account': name, 'status': 101, 'at': now or time.time()}
+            self.save()
+
+
+class Relay(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    # router, upstream and log live on the server, so more than one relay can exist.
+    ready = False
+
+    def setup(self):
+        # The TLS handshake runs in this request's own thread, so one slow or silent
+        # client cannot hold up the others (the listening socket itself is plain).
+        try:
+            self.request.settimeout(120)
+            self.request.do_handshake()
+            self.request.settimeout(900)
+            super().setup()
+            self.ready = True
+        except (ssl.SSLError, OSError):
+            self.request.close()
+
+    def handle(self):
+        if not self.ready:
+            return
+        self.sent = self.in_request = False
+        try:
+            super().handle()
+        except (ssl.SSLError, ConnectionError, TimeoutError, OSError, http.client.HTTPException, ValueError):
+            # Upstream or protocol trouble: the app gets an error answer, not a silent close.
+            if self.in_request and not self.sent:
+                try:
+                    self.simple(502, {'error': {'code': 'relay_upstream_error',
+                                                'message': 'The relay could not complete this request.'}})
+                except OSError:
+                    pass
+            self.close_connection = True
+
+    def finish(self):
+        if self.ready:
+            super().finish()
+
+    def log_message(self, *_):
+        pass
+
+    def simple(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.wfile.write(body)
+        self.sent = self.close_connection = True
+
+    def body(self):
+        """The whole request body, read once: a failover sends the very same request again."""
+        if self.headers.get('Transfer-Encoding', '').lower() == 'chunked':
+            pieces, size = [], 0
+            while True:
+                length = int(self.rfile.readline(64).split(b';')[0].strip() or b'0', 16)
+                if length == 0:
+                    while self.rfile.readline(64) not in (b'\r\n', b'\n', b''):
+                        pass  # trailing headers
+                    return b''.join(pieces)
+                if size + length > MAX_BODY:
+                    raise ValueError('request body too large')
+                pieces.append(self.rfile.read(length))
+                size += length
+                self.rfile.read(2)
+        length = int(self.headers.get('Content-Length') or 0)
+        if length > MAX_BODY:
+            raise ValueError('request body too large')
+        return self.rfile.read(length) if length else None
+
+    def with_sign_in(self, token, upgrade=False):
+        """The request's own headers for the next hop, signed as `token` when one is given.
+
+        Headers that describe only the connection between the app and the relay are
+        left out, except for an upgrade: its Connection and Upgrade headers have to
+        arrive upstream. Names keep the casing they came with.
+        """
+        keep = ('connection', 'upgrade') if upgrade else ()
+        headers, names = {}, set()
+        for name, value in self.headers.raw_items():
+            low = name.lower()
+            if low in names or low == 'host' or (low in DROPPED and low not in keep):
+                continue  # a repeated header keeps its first value
+            names.add(low)
+            if not (token and low in SIGN_IN_HEADERS):
+                headers[name] = value
+        headers['Host'] = self.server.upstream[0]
+        if upgrade:
+            if 'upgrade' not in names:
+                headers['Upgrade'] = 'websocket'
+            if 'connection' not in names:
+                headers['Connection'] = 'Upgrade'
+        if token:
+            headers['Authorization'] = f'Bearer {token[0]}'
+            headers['chatgpt-account-id'] = token[1]
+        return headers
+
+    ANSWER_SECONDS = 120
+
+    def open_tunnel(self, headers):
+        """Send an upgrade request upstream and read its answer before anything reaches the app.
+
+        Returns (upstream socket or None, status, the answer's head, what followed it).
+        A refused upgrade comes back whole, so it can be told apart and handed on.
+        """
+        context = ssl.create_default_context() if self.server.upstream[2] else None
+        upstream = None
+        try:
+            upstream = socket.create_connection(self.server.upstream[:2], timeout=60)
+            if context is not None:
+                upstream = context.wrap_socket(upstream, server_hostname=self.server.upstream[0])
+            upstream.settimeout(self.ANSWER_SECONDS)
+            head = f'{self.command} {self.path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in headers.items())
+            upstream.sendall((head + '\r\n').encode('latin-1'))
+            answer = b''
+            while b'\r\n\r\n' not in answer and len(answer) < 16384:
+                chunk = upstream.recv(4096)
+                if not chunk:
+                    break
+                answer += chunk
+        except OSError:
+            if upstream is not None:
+                upstream.close()
+            return None, 502, b'', b''
+        end, status = answer.find(b'\r\n\r\n'), self.status_of(answer)
+        if end < 0 or status is None:
+            upstream.close()
+            return None, 502, b'', b''
+        head, rest = answer[:end + 4], answer[end + 4:]
+        if status != 101:
+            rest = self.whole_body(upstream, head, rest)
+        return upstream, status, head, rest
+
+    @staticmethod
+    def status_of(answer):
+        """The status of a raw status line, or None."""
+        parts = answer.split(b' ', 2)
+        return int(parts[1]) if len(parts) > 2 and parts[0] == b'HTTP/1.1' and parts[1].isdigit() else None
+
+    def whole_body(self, upstream, head, body):
+        """A refused answer's body, read to its end or to one megabyte."""
+        values = {name.lower(): value for name, value in self.fields(head)}
+        length = _int(values.get('content-length'))
+        chunked = 'chunked' in values.get('transfer-encoding', '').lower()
+        while len(body) < 1048576 and not (length is not None and len(body) >= length) \
+                and not (chunked and re.search(rb'(?:^|\r\n)0\r\n\r\n$', body)):
+            try:
+                more = upstream.recv(65536)
+            except OSError:
+                break
+            if not more:
+                break
+            body += more
+        return body
+
+    @staticmethod
+    def fields(head):
+        """(name, value) pairs of a raw response head."""
+        return [tuple(part.strip().decode('latin-1') for part in line.partition(b':')[::2])
+                for line in head.split(b'\r\n')[1:] if b':' in line]
+
+    QUIET_SECONDS = 5
+
+    def carry(self, upstream, answer, name=None):
+        """Hand the accepted upgrade to the app, then copy both ways until one side closes.
+
+        A stream on a routed account (not on the session's own sign-in) is ended by
+        the relay at its next quiet moment once that account is no longer chosen.
+        The worker keeps one stream for turn after turn, and a turn should be routed
+        anew when its account has run dry in the meantime. The worker then opens a
+        new stream for its next request, as it does after any lost connection.
+        """
+        self.close_connection = self.sent = True
+        # An established stream is the worker's business. The relay adds no idle cutoff
+        # of its own, as a direct connection has none from this side; a day only bounds
+        # what a vanished peer on both ends would otherwise leave behind.
+        upstream.settimeout(IDLE_SECONDS)
+        self.request.settimeout(IDLE_SECONDS)
+        self.connection.sendall(answer)
+        state = {'last_from_openai': time.monotonic(), 'open': True}
+
+        def end():
+            for sock in (upstream, self.connection):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def pump(source, target, from_openai=False):
+            try:
+                while chunk := source.recv(65536):
+                    if from_openai:
+                        state['last_from_openai'] = time.monotonic()
+                    target.sendall(chunk)
+            except OSError:
+                pass
+            finally:
+                state['open'] = False
+                end()
+
+        def watch():
+            router = self.server.router
+            while state['open']:
+                time.sleep(1)
+                if not state['open']:
+                    return
+                router.reload_config()
+                if not router.eligible(name) and time.monotonic() - state['last_from_openai'] > self.QUIET_SECONDS:
+                    self.record(name, 101, 'stream ended: its account is no longer chosen')
+                    state['open'] = False
+                    end()
+                    return
+
+        sender = threading.Thread(target=pump, args=(self.connection, upstream), daemon=True)
+        sender.start()
+        if name and name != MAIN:
+            threading.Thread(target=watch, daemon=True).start()
+        pump(upstream, self.connection, from_openai=True)
+        sender.join(timeout=5)
+        upstream.close()
+
+    def answer(self, response, body=None):
+        self.send_response(response.status)
+        chunked = response.chunked
+        for key, value in response.getheaders():
+            low = key.lower()
+            if low not in ('connection', 'keep-alive', 'transfer-encoding') and not (chunked and low == 'content-length'):
+                self.send_header(key, value)
+        if chunked:
+            self.send_header('Transfer-Encoding', 'chunked')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.sent = self.close_connection = True
+        # Keep the upstream framing: chunks for streams and chunked replies, the body
+        # as it is otherwise. Ending a body by closing is not enough over TLS, where
+        # the worker reads a close without notice as a truncated body.
+        try:
+            if body is not None:
+                self.wfile.write((b'%x\r\n' % len(body) + body + b'\r\n') if chunked and body else b'')
+                self.wfile.write(b'0\r\n\r\n' if chunked else body)
+            else:
+                while chunk := response.read1(65536):
+                    self.wfile.write(b'%x\r\n' % len(chunk) + chunk + b'\r\n' if chunked else chunk)
+                if chunked:
+                    self.wfile.write(b'0\r\n\r\n')
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def connect(self):
+        if self.server.upstream[2]:
+            return http.client.HTTPSConnection(self.server.upstream[0], self.server.upstream[1], timeout=180)
+        return http.client.HTTPConnection(self.server.upstream[0], self.server.upstream[1], timeout=180)
+
+    def record(self, name, status, note):
+        """One line per request: account name, status and a note. Nothing else."""
+        if self.server.log is not None:
+            with self.server.log_lock:
+                self.server.log.write(json.dumps({'at': round(time.time()), 'account': name, 'status': status,
+                                                  'note': note}) + '\n')
+                self.server.log.flush()
+
+    def hand_back(self, raw):
+        """Give the app an upstream answer byte for byte, ending the connection after it."""
+        self.close_connection = self.sent = True
+        self.connection.sendall(raw)
+
+    def pass_through(self, body, upgrade, token=None):
+        """A request the router does not decide: send it on exactly as it came.
+
+        With `token` the session's own sign-in is added to a request that came without one.
+        """
+        if upgrade:
+            upstream, status, head, rest = self.open_tunnel(self.with_sign_in(token, upgrade=True))
+            if status == 101:
+                self.record(None, 101, 'websocket')
+                self.carry(upstream, head + rest)
+            elif head:
+                self.hand_back(head + rest)
+            else:
+                self.simple(502, {'error': {'code': 'relay_upstream_error',
+                                            'message': 'The relay could not reach OpenAI.'}})
+            return
+        connection = self.connect()
+        try:
+            connection.request(self.command, self.path, body=body, headers=self.with_sign_in(token))
+            response = connection.getresponse()
+        except (OSError, http.client.HTTPException):
+            connection.close()
+            self.simple(502, {'error': {'code': 'relay_upstream_error',
+                                        'message': 'The relay could not reach OpenAI.'}})
+            return
+        self.record(None, response.status, f'{self.command} {masked_path(self.path)}' + (', signed for the app' if token else ''))
+        self.answer(response, None if response.status == 200 else response.read())
+        connection.close()
+
+    @staticmethod
+    def reason(status, limit):
+        """What a refusal was about, for the log."""
+        return 'limit' if limit else 'sign-in' if status in (401, 403) else 'refused'
+
+    def session_app_running(self):
+        """True while the app the router started for this session is running.
+
+        The launcher notes that app's process id; a file that is missing, unreadable or
+        names a process that is gone says false, whatever else may be talking to the relay.
+        """
+        try:
+            pid = int((state_root() / '.session.pid').read_text().strip())
+            os.kill(pid, 0)
+        except (OSError, ValueError):
+            return False
+        return pid > 0
+
+    def forward(self):
+        """Carry one request: the first account that can take it serves it.
+
+        The app only ever sees OpenAI's own answers. When an account refuses, that
+        is kept from the app and the request goes to the next account, until the
+        session's own sign-in takes it, as it would have without the relay.
+        The app's question about its own allowance (USAGE_PATH) is carried the same
+        way, so that the app keeps offering to send while an account has allowance.
+        """
+        self.in_request = True
+        route = self.path.split('?')[0]
+        allowance = route.endswith(USAGE_PATH)
+        upgrade = not allowance and self.headers.get('Upgrade', '').lower() == 'websocket'
+        bearer = self.headers.get('Authorization', '').removeprefix('Bearer ') or None
+        names, may_sign = ([], False)
+        if allowance or route.endswith(MODEL_PATH):
+            names, may_sign = self.server.router.candidates(self.path, bearer)
+            if may_sign and not names:
+                names = self.server.router.await_reading()
+        try:
+            body = self.body()
+        except (ValueError, OSError):
+            self.simple(413, {'error': {'code': 'request_too_large',
+                                        'message': 'The relay cannot carry this request.'}})
+            return
+        if not may_sign:
+            # The worker signs what it sends to OpenAI's own address. Its requests to OpenAI's
+            # Apps arrive at the relay without any sign-in and are refused there, so they go out
+            # signed with the session's own, as they would have without the relay. Only those:
+            # the two methods the worker uses, the Apps address itself or a path under it, never
+            # an upgrade, and only while the app the router started for this session is running.
+            own = None
+            if (not bearer and not upgrade and self.command in ('GET', 'POST')
+                    and (route == APPS_PATH or route.startswith(APPS_PATH + '/')) and self.session_app_running()):
+                own = self.server.router.token(MAIN)
+            self.pass_through(body, upgrade, own)
+            return
+        router, raw, give_back = self.server.router, None, None
+        for name in names + [MAIN]:
+            token = router.token(name) if name != MAIN else None
+            if name != MAIN and token is None:
+                self.record(name, 0, 'no sign-in that can be used now')
+                continue
+            if upgrade:
+                upstream, status, head, rest = self.open_tunnel(self.with_sign_in(token, upgrade=True))
+                if status == 101:
+                    router.served_on_socket(name)
+                    self.record(name, 101, 'websocket')
+                    if name != MAIN:
+                        router.refresh_soon(name)  # a WebSocket carries no quota headers
+                    self.carry(upstream, head + rest, name)
+                    return
+                if upstream is not None:
+                    upstream.close()
+                limit = is_limit_refusal(status, rest, self.fields(head))
+                move_on = router.after_answer(name, status, rest, self.fields(head))
+                if not head or name == MAIN or not move_on:
+                    raw = head + rest  # nothing (unreachable), or OpenAI's own answer
+                    break
+                self.record(name, status, f'upgrade refused: {self.reason(status, limit)}')
+                continue
+            connection = self.connect()
+            started = time.monotonic()
+            try:
+                connection.request(self.command, self.path, body=body, headers=self.with_sign_in(token))
+                response = connection.getresponse()
+            except (OSError, http.client.HTTPException):
+                connection.close()
+                if name == MAIN:
+                    raise  # the same trouble the app would see without the relay
+                self.record(name, 502, 'unreachable')
+                continue
+            if response.status == 200:
+                if allowance:
+                    router.note_allowance(name, response.getheaders())
+                    self.record(name, 200, 'allowance shown to the app')
+                else:
+                    router.observe(name, response.getheaders(), response.status)
+                    self.record(name, 200, f'{time.monotonic() - started:.1f}s')
+                self.answer(response)
+                connection.close()
+                return
+            head = response.read()
+            limit = is_limit_refusal(response.status, head, response.getheaders())
+            move_on = router.after_answer(name, response.status, head, response.getheaders())
+            connection.close()
+            if name == MAIN or not move_on:
+                # The session's own answer to its own request, or an error that is about
+                # the request itself: every account would answer the same.
+                give_back = lambda response=response, head=head: self.answer(response, head)
+                self.record(name, response.status, 'answer passed on')
+                break
+            self.record(name, response.status, f'refused: {self.reason(response.status, limit)}')
+        if give_back is not None:
+            give_back()
+        elif raw:
+            self.hand_back(raw)
+        else:
+            self.simple(502, {'error': {'code': 'relay_upstream_error',
+                                        'message': 'The relay could not reach OpenAI.'}})
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = forward
+
+
+def write_extensions(folder):
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    (folder / 'extensions.cnf').write_text('subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n'
+                                           'keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n')
+
+
+def ensure_certificate(folder, days_left=5):
+    """The relay's own certificate authority and certificate, for 127.0.0.1 only."""
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(folder, 0o700)
+    write_extensions(folder)
+    leaf, key, authority, authority_key = (folder / n for n in ('cert.pem', 'key.pem', 'ca.pem', 'ca-key.pem'))
+    bundle = folder / 'bundle.pem'
+
+    def openssl(*args):
+        subprocess.run(['openssl', *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    renew = not leaf.exists() or subprocess.run(['openssl', 'x509', '-checkend', str(days_left * 86400), '-noout',
+                                                 '-in', str(leaf)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    if renew:
+        if not authority.exists():
+            openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(authority_key), '-out', str(authority),
+                    '-days', '3650', '-subj', '/CN=codex-relay on this computer', '-addext', 'basicConstraints=critical,CA:TRUE',
+                    '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
+        request = folder / 'request.csr'
+        openssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(key), '-out', str(request), '-subj', '/CN=codex-relay')
+        openssl('x509', '-req', '-in', str(request), '-CA', str(authority), '-CAkey', str(authority_key), '-CAcreateserial',
+                '-out', str(leaf), '-days', '120', '-extfile', str(folder / 'extensions.cnf'))
+        request.unlink(missing_ok=True)
+        for path in (key, authority_key):
+            os.chmod(path, 0o600)
+        system_roots = next((p for p in ('/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt')
+                             if Path(p).exists()), None)
+        bundle.write_bytes((Path(system_roots).read_bytes() if system_roots else b'') + authority.read_bytes())
+    return leaf, key, bundle
+
+
+def public_key_pin(certificate):
+    """Chromium's name for a certificate's public key: it will trust that key alone."""
+    def run(*args, data=None):
+        return subprocess.run(['openssl', *args], input=data, check=True, capture_output=True).stdout
+    public = run('x509', '-in', str(certificate), '-pubkey', '-noout')
+    return base64.b64encode(run('dgst', '-sha256', '-binary', data=run('pkey', '-pubin', '-outform', 'der', data=public))).decode()
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def get_request(self):
+        connection, address = super().get_request()
+        return self.context.wrap_socket(connection, server_side=True, do_handshake_on_connect=False), address
+
+    def announce(self, text):
+        """One line in the log that is not about a request."""
+        with self.log_lock:
+            self.log.write(json.dumps({'at': round(time.time()), 'account': None, 'status': 0, 'note': text}) + '\n')
+            self.log.flush()
+
+
+def is_relay(pid):
+    """True when this process id is a running relay, not some other process that reused it."""
+    try:
+        command = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+    except OSError:
+        return False
+    return any(part.endswith(b'codex-relay') for part in command) and b'run' in command
+
+
+def build(config, root=None):
+    """The listening relay, not yet serving. Returns (server, info)."""
+    root = Path(root) if root else state_root()
+    leaf, key, bundle = ensure_certificate(root / 'relay')
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(leaf), str(key))
+    server = Server(('127.0.0.1', int(config['port'])), Relay)
+    server.context = context
+    server.router = Router(config, root / 'relay-state.json')
+    server.upstream = (config['upstream_host'], int(config['upstream_port']), bool(config['upstream_tls']))
+    server.log = open(root / 'relay.jsonl', 'a')
+    server.log_lock = threading.Lock()
+    server.router.tell = server.announce
+    port = server.server_address[1]
+    info = {'port': port, 'ca': str(bundle), 'base_url': f'https://127.0.0.1:{port}/backend-api',
+            'pin': public_key_pin(leaf), 'pid': os.getpid(), 'started_at': time.time()}
+    return server, info
+
+
+def verdict_line(text):
+    """The launcher's one-line verdict on the next app build, from its `--quiet` output."""
+    for line in text.splitlines():
+        if line.startswith('UPDATE_CHECK '):
+            try:
+                verdict = json.loads(line[len('UPDATE_CHECK '):])
+            except ValueError:
+                break
+            if isinstance(verdict, dict):
+                return verdict
+    return {'ok': None, 'tested': False, 'offered': None, 'why': 'the launcher gave no verdict'}
+
+
+class LauncherChild:
+    """The launcher's child process while a check runs, so that it cannot outlive the relay.
+
+    A check may download a large package and take minutes. One is started here and
+    waited for in short steps, never with one blocking call; serve() ends any child
+    still running when the relay stops, and waits briefly for it to be gone.
+    """
+
+    STEP = 0.5              # seconds between looks at a running check
+    END_WAIT = 4.0           # seconds a stopping relay waits at most for its child
+    CHECK_SECONDS = 3700.0   # a check longer than this is ended and reported as not run
+
+    def __init__(self, start=subprocess.Popen):
+        self.start = start
+        self.child = None
+        self.stopped = False  # set by end(): after that no check is started
+        self.lock = threading.Lock()
+
+    def check(self, command):
+        """One launcher check to its end: its verdict, or None once the relay has stopped.
+
+        The launcher's one-line answer is on the child's stdout. A check that cannot
+        be started, or that outlives CHECK_SECONDS, is reported as not run.
+        """
+        with self.lock:
+            if self.stopped:
+                return None
+            try:
+                child = self.start(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   text=True, cwd='/')
+            except OSError as error:
+                return {'ok': None, 'tested': False, 'offered': None,
+                        'why': f'the check could not run ({type(error).__name__})'}
+            self.child = child
+        deadline = time.monotonic() + self.CHECK_SECONDS
+        while child.poll() is None and time.monotonic() < deadline:
+            time.sleep(self.STEP)
+        if self.stopped:
+            return None  # the relay is on its way out: an ended check notes nothing
+        if child.poll() is None:  # outlived its time, like a download that stopped moving
+            try:
+                child.kill()
+                child.wait(timeout=self.END_WAIT)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # already dead, or killed and beyond waiting for: nothing more to do
+            return {'ok': None, 'tested': False, 'offered': None,
+                    'why': 'the check could not run (TimeoutExpired)'}
+        try:
+            return verdict_line(child.stdout.read())
+        except OSError as error:
+            return {'ok': None, 'tested': False, 'offered': None,
+                    'why': f'the check could not run ({type(error).__name__})'}
+
+    def end(self):
+        """End a child still running, if any, when the relay stops, and wait briefly for it.
+
+        Nothing is started after this. The child is told to end and given a few
+        seconds, and killed should it need more.
+        """
+        with self.lock:
+            self.stopped = True
+            child, self.child = self.child, None
+        if child is None or child.poll() is not None:
+            return
+        try:
+            child.terminate()
+        except OSError:
+            pass  # it ended on its own in the last moment
+        deadline = time.monotonic() + self.END_WAIT
+        while child.poll() is None and time.monotonic() < deadline:
+            time.sleep(self.STEP)
+        if child.poll() is None:  # SIGTERM was not enough
+            try:
+                child.kill()
+            except OSError:
+                pass
+            while child.poll() is None and time.monotonic() < deadline + self.END_WAIT:
+                time.sleep(self.STEP)
+
+
+def watch_pause(config, key, default):
+    """The seconds of one of the watch's pauses: a value that is not a number waits the default."""
+    value = config.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        value = default
+    return max(1, int(value)) * 60
+
+
+def watch_app_builds(router, minutes, launcher=None, child=None, pause=time.sleep):
+    """Test the app build the package feed offers, over and over, before it is installed.
+
+    Nothing is installed. The launcher downloads the package to a temporary folder,
+    tests that build offline and says what it found (`chatgpt-router update check
+    --candidate`). A build it has already tested is not downloaded again. The result
+    is kept in the relay's state for the pill; the log names a change in it, not
+    every check. Nothing is asked for the first "update_watch_first_minutes" of the
+    relay's run (5 by default), so that a relay started only to be stopped soon
+    checks nothing; when the relay stops, nothing is asked after that either. The
+    watch's settings may be changed in config.json while the relay runs, and a
+    cycle that fails is named in the log and followed by the next.
+    """
+    launcher = Path(launcher or LAUNCHER)
+    child = child or LauncherChild()
+    pause(watch_pause(router.config, 'update_watch_first_minutes', 5))
+    while True:
+        try:
+            if router.config.get('update_watch', True) and launcher.exists():
+                verdict = child.check([sys.executable, '-I', str(launcher), 'update', 'check',
+                                       '--candidate', '--quiet'])
+                if verdict is None:
+                    return  # the relay is stopping: no further check belongs to it
+                router.note_app_update(verdict)
+        except Exception as error:  # one cycle's own error must not end the watch
+            if router.tell:
+                router.tell(f'the next app build check failed ({type(error).__name__})')
+        pause(watch_pause(router.config, 'update_watch_minutes', minutes))
+
+
+def serve(config):
+    server, info = build(config)
+    (state_root() / 'relay.json').write_text(json.dumps(info))
+    print(json.dumps(info), flush=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # an orderly exit leaves no relay.json behind
+    # Listen at once; the first allowance reading follows directly and then repeats.
+    server.router.start_refreshing(int(config.get('probe_seconds', 240)))
+    # And now and then the next app build is tested offline, before it is installed.
+    child = LauncherChild()
+    threading.Thread(target=watch_app_builds, args=(server.router, 30),
+                     kwargs={'child': child}, daemon=True).start()
+    try:
+        server.serve_forever()
+    finally:
+        child.end()  # a launcher child never outlives the relay
+        (state_root() / 'relay.json').unlink(missing_ok=True)
+
+
+def running():
+    """The running relay's details, or None."""
+    try:
+        info = json.loads((state_root() / 'relay.json').read_text())
+        return info if is_relay(int(info['pid'])) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def stop(pid):
+    """End the relay with this process id, and wait until it is gone."""
+    for sig, tries in ((signal.SIGTERM, 100), (signal.SIGKILL, 40)):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return
+        for _ in range(tries):
+            time.sleep(0.05)
+            if not is_relay(pid):
+                return
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('command', choices=('start', 'stop', 'restart', 'status', 'log', 'run'))
+    args = parser.parse_args(argv)
+    if args.command in ('start', 'run'):
+        # These two need the settings. The other commands manage without them (status
+        # falls back to the accounts on record), and a config.json that cannot be
+        # read is named in one line, not a traceback.
+        try:
+            config = load_config()
+        except (OSError, ValueError, TypeError) as error:
+            print(f'{state_root() / "config.json"} could not be read ({type(error).__name__})')
+            return 1
+    if args.command == 'run':
+        serve(config)
+        return 0
+    if args.command == 'start':
+        if running():
+            print('codex-relay is already running')
+            return 0
+        subprocess.Popen([sys.executable, '-I', str(Path(__file__).resolve()), 'run'], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(120):
+            info = running()
+            if info:
+                print(f'codex-relay is listening on 127.0.0.1:{info["port"]}')
+                return 0
+            time.sleep(0.25)
+        print('codex-relay did not start')
+        return 1
+    if args.command == 'restart':
+        main(['stop'])
+        return main(['start'])
+    info = running()
+    if args.command == 'status':
+        if not info:
+            print('codex-relay is not running')
+            return 1
+        try:
+            config = load_config()
+        except (OSError, ValueError, TypeError):
+            config = None  # the accounts on record are named instead of the order
+        router = Router(config or dict(DEFAULTS), state_root() / 'relay-state.json')
+        for name in (config['order'] if config else router.state['accounts']):
+            account = router.state['accounts'].get(name) or {}
+            read = account.get('updated_at')
+            shown = ('no reading yet' if not read else
+                     f'{account["used_pct"]:.0f}% used, plan {account.get("plan")}, limit reached: '
+                     f'{account.get("limit_reached")}, read {max(0, int(time.time() - read))} s ago')
+            if account.get('refused_at'):
+                shown += ', sign-in refused lately'
+            print(f'{name:<9}{shown}')
+        print(f'model requests carried: {router.state["requests"]}, last: {router.state.get("last", {}).get("account")}')
+        update = router.state.get('app_update') or {}
+        if update.get('offered'):
+            shown = 'ok for routing' if update.get('ok') is True else str(update.get('why') or 'not tested')
+            print(f"next app build {update['offered']}: {shown}")
+        return 0
+    if args.command == 'log':
+        path = state_root() / 'relay.jsonl'
+        for line in (path.read_text().splitlines()[-20:] if path.exists() else []):
+            print(line)
+        return 0
+    if not info:
+        (state_root() / 'relay.json').unlink(missing_ok=True)  # left behind by a crash or an older relay
+        print('codex-relay is not running')
+        return 1
+    stop(int(info['pid']))
+    (state_root() / 'relay.json').unlink(missing_ok=True)
+    print('codex-relay stopped')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

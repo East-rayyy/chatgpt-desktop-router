@@ -1,0 +1,9 @@
+# Build from the verified offline image, using only the installed Chrome binaries as an extra context.
+FROM chatgpt-desktop-lab:offline
+USER root
+COPY --from=chrome / /opt/google/chrome/
+COPY signin.sh /usr/local/bin/lab-signin
+RUN chmod 0755 /usr/local/bin/lab-signin && test -x /opt/google/chrome/chrome
+USER 10001:10001
+ENV HOME=/home/lab XDG_CONFIG_HOME=/home/lab/config XDG_DATA_HOME=/home/lab/data XDG_CACHE_HOME=/home/lab/cache CODEX_HOME=/home/lab/codex
+ENTRYPOINT ["dbus-run-session", "--", "/usr/local/bin/lab-signin"]

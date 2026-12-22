@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""The worker the desktop app starts, pointed at the local relay.
+
+The desktop app honors CODEX_CLI_PATH for the worker it launches. Point it at
+this file (chatgpt-router session does): for `app-server` it starts the real
+worker with the backend address changed to the relay's and told to trust the
+relay's certificate. Every other call (version checks, the daemon, other
+subcommands) runs the real worker untouched. Nothing in the installed app is
+modified. The one thing never handed on is the app's pointer to this file,
+CODEX_CLI_PATH: the worker would note that name in its own config.
+
+Two things must hold before anything is changed, and otherwise the real worker
+starts exactly as it would have:
+  - codex-relay is running;
+  - the app that started this one was itself started with the relay's public key
+    pinned, which only the router's launcher does. Without that the app cannot
+    load its workspace settings through the relay. That is read from the command
+    lines of the app's processes, never from the environment: whatever the app is
+    given in its environment it hands on to everything started from it.
+
+The app's own sign-in keeps working through the relay: only model requests are
+served under another account.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+REAL = '/usr/lib/chatgpt/resources/codex'
+PIN_FLAG = '--ignore-certificate-errors-spki-list='
+UNTOUCHED = ('daemon', 'proxy', 'generate-ts', 'generate-json-schema', 'help')
+
+
+def state_root():
+    return Path(os.environ.get('CHATGPT_ROUTER_HOME') or Path.home() / '.local/share/chatgpt-router')
+
+
+def relay():
+    """The running relay's details, or None.
+
+    The process named in relay.json must be a relay for the file to count: a relay
+    that crashed or was killed leaves the file behind, and its process id may be
+    reused by anything.
+    """
+    try:
+        info = json.loads((state_root() / 'relay.json').read_text())
+        parts = Path(f'/proc/{int(info["pid"])}/cmdline').read_bytes().split(b'\0')
+        if b'run' not in parts or not any(part.endswith(b'codex-relay') for part in parts):
+            return None
+        return info if info.get('base_url') and info.get('ca') else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def routed(argv, info):
+    """The app-server command with the relay's address added, or None."""
+    if info is None or 'app-server' not in argv or not info.get('base_url'):
+        return None
+    position = argv.index('app-server')
+    before = argv[:position]
+    # The subcommand must be the first one: only "-c value" overrides may precede it.
+    if len(before) % 2 or any(argument != '-c' for argument in before[::2]):
+        return None
+    following = argv[position + 1:position + 2]
+    if following and following[0] in UNTOUCHED:
+        return None
+    return argv[:position + 1] + ['-c', f'chatgpt_base_url="{info["base_url"]}"'] + argv[position + 1:]
+
+
+def parent(pid):
+    try:
+        for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+            if line.startswith('PPid:'):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        pass  # gone while looked at: nothing above it can be read
+    return 0
+
+
+def pinned(command, pin=None):
+    """True when an app process's command line, as /proc shows it, pins the relay's key.
+
+    The flag counts at the start of an argument. A desktop build of the app rewrites
+    its main process's command line into one field with spaces where the separators
+    were (seen on a real desktop), so in that first field the flag also counts right
+    after a space. In any other argument the flag's text is only the value of something
+    else, and does not count. The flag may name several keys, separated by commas; with
+    `pin` given, as text, only that key counts.
+    """
+    flag = PIN_FLAG.encode()
+    keys = []
+
+    def take(field, at):
+        for key in field[at + len(flag):].split(b' ')[0].split(b','):
+            if key:
+                keys.append(key)
+
+    for number, field in enumerate(command.split(b'\0')):
+        if field.startswith(flag):
+            take(field, 0)
+        if number == 0:
+            at = field.find(b' ' + flag)
+            while at >= 0:
+                take(field, at + 1)
+                at = field.find(b' ' + flag, at + 1)
+    if not keys:
+        return False
+    wanted = pin.encode() if isinstance(pin, str) else None
+    return wanted in keys if wanted is not None else True
+
+
+def app_started_by_router(pin=None):
+    """True when the app that started this process has the relay's key pinned.
+
+    The flag is looked for in the command line of each process above this one, up to
+    the app's main process: the app passes it down to every process it starts, and
+    those lines keep their arguments apart where the main process's line may not.
+    """
+    if os.environ.get('CODEX_WORKER_ROUTE') == '1':
+        return True  # said by a test or a lab script that has no app above it
+    pid = os.getppid()
+    for _ in range(8):
+        try:
+            command = Path(f'/proc/{pid}/cmdline').read_bytes()
+        except OSError:
+            return False
+        if pinned(command, pin):
+            return True
+        if b'--type=' not in command:
+            return False  # the app's main process, whatever started it, without the flag
+        pid = parent(pid)
+        if pid <= 1:
+            return False
+    return False
+
+
+def main(argv):
+    info = relay()
+    command = routed(argv, info) if info and app_started_by_router(info.get('pin')) else None
+    environment = dict(os.environ)
+    # The worker notes this name in its own config file, for a tool it starts. There it must
+    # name the real worker: the app's pointer to this stand-in is not handed on any further.
+    environment.pop('CODEX_CLI_PATH', None)
+    if command is not None:
+        environment['CODEX_CA_CERTIFICATE'] = info['ca']
+    os.execve(REAL, [REAL, *(command or argv)], environment)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

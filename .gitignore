@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.png
+*.webm
+*.mp4
+*.log
+artifacts/
+profiles/
+/.claude/temp/
+auth.json
+config.toml
+.env*

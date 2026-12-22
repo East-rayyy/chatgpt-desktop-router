@@ -1,0 +1,1901 @@
+#!/usr/bin/env python3
+"""Launcher for the ChatGPT desktop app (Codex) with several accounts behind one session.
+
+    chatgpt-router session            bring everything up and start the app on its default
+                                      profile (your main account): the relay, the offline
+                                      build check, the quota pill, then the app with its
+                                      worker routed through codex-relay
+    chatgpt-router open               or: the first profile with allowance, in its own window
+    chatgpt-router status             every account: allowance, cap, reset time
+    chatgpt-router list               the configured profiles
+    chatgpt-router set NAME 50        pass an account over once it has used 50% of its weekly allowance
+    chatgpt-router seed NAME 55 [RESET_AT]
+                                      note a quota reading nothing else has reported yet;
+                                      the relay takes it as that account's current reading
+                                      (RESET_AT: unix seconds when its allowance resets)
+    chatgpt-router add NAME           a new profile, opened in its own window for signing in
+    chatgpt-router remove NAME        take a profile out of the order and move its folder aside
+    chatgpt-router pill start|stop|status    the quota pill inside the app's window
+    chatgpt-router doctor             one line per part, each ok or needing attention
+    chatgpt-router update             is the installed app build verified for routing?
+        update check                  test the installed build offline and put it on record
+        update check --candidate      test the build the app's own signed feed offers next
+                                      (or the package manager's lists; downloaded and
+                                      unpacked, never installed)
+        update check --candidate --quiet   one UPDATE_CHECK line, for a watcher
+        update status --feed          the version the signed feed offers (needs the network)
+        update retry                  drop the record of the installed build and test it again
+        update on | off               switch the offline build check on or off
+
+Each extra account lives in its own profile directory: its own Codex home, app data and
+window state. The router reads each profile's remaining allowance through the app's own
+worker, then opens the app on the first profile in your order that still has allowance.
+With `session`, the app keeps its default profile and sign-in, and only its model requests
+are served under the other accounts (that is codex-relay's work). Credentials stay inside
+each profile; the router only chooses which directory the app is pointed at.
+
+The router depends on two details of the installed app, and an app update may change
+either. A build the router has not seen is tested offline, in a container without network,
+before the app is routed through it; a build that fails gets the app started as without
+the router. "update_check": false in config.json turns that off. The next build is read
+from the app's own signed feed when that can be verified, and otherwise downloaded
+through the package manager's lists.
+
+State root: $CHATGPT_ROUTER_HOME or ~/.local/share/chatgpt-router
+  config.json   {"order": ["one", "two", "main"], "min_remaining_pct": 5,
+                 "caps": {"one": 90}, "cap_pct": 100, "probe_main": false,
+                 "extra_args": [], "route": true, "update_check": true, "pill": true}
+  profiles/<name>/{codex,chromium,config,data,cache,state}
+  removed/<name>-<stamp>/   a profile taken out, kept to be moved back
+  verified.json what is on record per app build
+  .session.pid, .pill.pid   the processes the router started
+"main" means the app's default profile. It is ranked only when "probe_main" is
+true (that starts a worker on your real Codex home), and is never opened here.
+"""
+import argparse
+import base64
+import glob
+import gzip
+import hashlib
+import json
+import lzma
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+APP = os.environ.get('CHATGPT_ROUTER_APP') or '/usr/bin/chatgpt'
+WRAPPER = str(Path(__file__).resolve().parent / 'codex-worker')
+RELAY = str(Path(__file__).resolve().parent / 'codex-relay')
+PILL = str(Path(__file__).resolve().parent / 'quota-pill')
+WORKER = '/usr/lib/chatgpt/resources/codex'
+# Where the installed app lives, the files a build is known by, and the image its builds are tested in.
+APP_DIR = Path(os.environ.get('CHATGPT_ROUTER_APP_DIR') or '/usr/lib/chatgpt')
+BUILD_FILES = ('ChatGPT', 'codex-launcher', 'resources/app.asar', 'resources/codex')
+TEST_IMAGE = os.environ.get('CHATGPT_ROUTER_TEST_IMAGE') or 'chatgpt-desktop-lab:offline'
+VERIFIED = 'verified.json'
+MAIN = 'main'
+# The app's own apt feed: where its source file lives, what it is called there, and how
+# much of it is read. Nothing here needs the package manager's lists or an administrator.
+SOURCES = '/etc/apt/sources.list.d/*.sources'
+FEED_SOURCE = 'ChatGPT'          # the X-Repolib-Name of the app's deb822 source stanza
+RELEASE_LIMIT = 256 * 1024       # an InRelease document
+PACKAGE_LIMIT = 1024 * 1024 * 1024   # the offered package (the app is over 500 MB)
+CLIENT = 'chatgpt-router'        # the only thing sent besides the request itself
+# App data directories that belong to one account; "state" holds the app's log files.
+PARTS = ('codex', 'chromium', 'config', 'data', 'cache', 'state')
+INIT = {'id': 0, 'method': 'initialize', 'params': {
+    'clientInfo': {'name': 'chatgpt_router', 'title': 'chatgpt_router', 'version': '0.0.0'}}}
+LIMITS = {'id': 1, 'method': 'account/rateLimits/read', 'params': {}}
+NOT_SIGNED_IN = (-32600, 'authentication required')
+PROBE_SECONDS = 30
+
+
+def state_root():
+    return Path(os.environ.get('CHATGPT_ROUTER_HOME') or Path.home() / '.local/share/chatgpt-router')
+
+
+def check_shapes(settings, path):
+    """Stop cleanly, naming the key, when a setting the router relies on in config.json has
+    the wrong shape. Keys it does not rely on are not its business."""
+    def bad(key, wanted):
+        raise SystemExit(f'{path}: "{key}" must be {wanted}.')
+
+    def is_number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    if 'order' in settings and (not isinstance(settings['order'], list)
+                                 or not all(isinstance(name, str) for name in settings['order'])):
+        bad('order', 'a list of profile names')
+    if 'caps' in settings and not isinstance(settings['caps'], dict):
+        bad('caps', 'an object naming a percentage per profile')
+    if 'extra_args' in settings and (not isinstance(settings['extra_args'], list)
+                                      or not all(isinstance(part, str) for part in settings['extra_args'])):
+        bad('extra_args', 'a list of strings')
+    if 'min_remaining_pct' in settings and not is_number(settings['min_remaining_pct']):
+        bad('min_remaining_pct', 'a number')
+    for key in ('probe_main', 'route', 'update_check', 'pill', 'update_watch'):
+        if key in settings and not isinstance(settings[key], bool):
+            bad(key, 'true or false')
+
+
+def load_config():
+    path = state_root() / 'config.json'
+    config = {'order': [], 'min_remaining_pct': 5, 'probe_main': False, 'extra_args': []}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text())
+        except ValueError:
+            raise SystemExit(f'{path} is not valid JSON.')
+        if not isinstance(loaded, dict):
+            raise SystemExit(f'{path} must contain a JSON object.')
+        check_shapes(loaded, path)
+        config.update(loaded)
+    return config
+
+
+def profile_dir(name):
+    return state_root() / 'profiles' / name
+
+
+def profile_env(name):
+    """Environment for one profile; the default profile keeps the inherited one."""
+    if name == MAIN:
+        return dict(os.environ)
+    base = profile_dir(name)
+    env = dict(os.environ)
+    env.update(CODEX_HOME=str(base / 'codex'), XDG_CONFIG_HOME=str(base / 'config'),
+               XDG_DATA_HOME=str(base / 'data'), XDG_CACHE_HOME=str(base / 'cache'),
+               XDG_STATE_HOME=str(base / 'state'))
+    return env
+
+
+def window_class(name):
+    data = profile_dir(name) / 'chromium' if name != MAIN else None
+    return None if data is None else f'chatgpt ({data}).Chatgpt'
+
+
+def restore_worker_name(config=None, path=None):
+    """Put the real worker's name back where the app wrote the stand-in's. True when it did.
+
+    The app writes the value of CODEX_CLI_PATH from its environment into the session
+    config at every start, for a tool it starts there. Through the router that value
+    is the stand-in's path, which works exactly the same; the file is still left as
+    it was, so the pill calls this whenever it refreshes. Only that one whole line
+    changes, and a file that someone else wrote while the replacement was prepared
+    is left alone for the next attempt.
+    """
+    config = config or load_config()
+    home = Path(config.get('session_home') or '~/.codex').expanduser()
+    place = Path(os.path.realpath(path or home / 'config.toml'))
+    written = f'CODEX_CLI_PATH = "{WRAPPER}"'
+    try:
+        text = place.read_text()
+        seen = place.stat().st_mtime_ns
+    except (OSError, UnicodeError):
+        return False
+    pattern = re.compile(r'(?m)^' + re.escape(written) + r'[ \t]*$')
+    if not pattern.search(text):
+        return False
+    restored = pattern.sub(lambda _: f'CODEX_CLI_PATH = "{WORKER}"', text)
+    try:
+        if place.stat().st_mtime_ns != seen:
+            return False  # the app or the worker wrote in between; the next attempt takes it
+        descriptor, name = tempfile.mkstemp(dir=str(place.parent), prefix=place.name + '.router-')
+        with os.fdopen(descriptor, 'w') as handle:
+            handle.write(restored)
+        os.chmod(name, place.stat().st_mode & 0o777)
+        os.replace(name, str(place))
+    except OSError:
+        try:
+            os.unlink(name)
+        except (OSError, UnboundLocalError):
+            pass
+        return False
+    return True
+
+
+def read_limits(env, seconds=None):
+    """Ask one profile's worker for its allowance. Returns the reply or raises.
+
+    The worker answers on stdout and then idles, so it is stopped here once the
+    reply arrives or `seconds` pass, whichever comes first.
+    """
+    worker = subprocess.Popen([WORKER, 'app-server'], env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    lines = queue.Queue()
+
+    def read():
+        try:
+            for line in worker.stdout:
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put(None)
+
+    def feed():
+        try:
+            worker.stdin.write(json.dumps(INIT) + '\n' + json.dumps({'method': 'initialized'}) + '\n'
+                               + json.dumps(LIMITS) + '\n')
+            worker.stdin.flush()
+        except OSError:
+            pass
+
+    threading.Thread(target=read, daemon=True).start()
+    threading.Thread(target=feed, daemon=True).start()
+    reply, deadline = None, time.monotonic() + (PROBE_SECONDS if seconds is None else seconds)
+    try:
+        while reply is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                line = lines.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            # Only a response to our request counts; the worker may send its own requests.
+            if (str(message.get('id')) == str(LIMITS['id']) and message.get('id') is not None
+                    and ('result' in message or 'error' in message)):
+                reply = message
+    finally:
+        try:
+            worker.stdin.close()
+        except OSError:
+            pass
+        worker.terminate()  # an orderly end, as the app itself stops its worker
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait()
+        worker.stdout.close()
+    if reply is None:
+        raise RuntimeError('no reply')
+    return reply
+
+
+def as_timestamp(value):
+    """`value` only when it is a plain number (unix seconds); anything else reads as none."""
+    return value if type(value) in (int, float) else None
+
+
+def classify(reply):
+    """Turn one worker reply into a rankable state. Keeps no identifiers."""
+    result = {'state': 'error', 'plan': None, 'used_pct': None, 'resets_at': None, 'reason': None}
+    error = reply.get('error')
+    if isinstance(error, dict):
+        code, message = error.get('code'), error.get('message') or ''
+        if code == NOT_SIGNED_IN[0] and NOT_SIGNED_IN[1] in message:
+            result.update(state='signed-out', reason='not signed in')
+        else:
+            result['reason'] = f'worker error {code}'
+        return result
+    payload = reply.get('result') or {}
+    limits = payload.get('rateLimits')
+    primary = (limits.get('primary') or {}) if isinstance(limits, dict) else {}
+    used = primary.get('usedPercent')
+    if type(used) not in (int, float) or not 0 <= used <= 100:
+        result.update(state='signed-out', reason='no allowance reported')
+        return result
+    windows = []
+    for key in ('primary', 'secondary'):
+        window = limits.get(key) or {}
+        pct = window.get('usedPercent')
+        if type(pct) in (int, float) and 0 <= pct <= 100:
+            windows.append({'used_pct': pct, 'minutes': window.get('windowDurationMins'),
+                            'resets_at': as_timestamp(window.get('resetsAt'))})
+    credits = limits.get('credits') or {}
+    reset_count = (payload.get('rateLimitResetCredits') or {}).get('availableCount')
+    result.update(state='ok', plan=limits.get('planType'), used_pct=used, resets_at=as_timestamp(primary.get('resetsAt')),
+                  windows=windows, reset_count=reset_count if type(reset_count) is int and reset_count >= 0 else None,
+                  credits_available=True if credits.get('hasCredits') is True or credits.get('unlimited') is True
+                  else False if credits.get('hasCredits') is False and credits.get('unlimited') is False else None,
+                  ordinary_allowed=payload.get('ordinaryUsageAllowed'), spend_blocked=limits.get('spendControlReached'))
+    return result
+
+
+def probe(name):
+    """State of one profile: ok, signed-out or error."""
+    if name != MAIN and not (profile_dir(name) / 'codex').is_dir():
+        # The worker refuses to start without a Codex home, so nothing is signed in here.
+        return {'state': 'signed-out', 'plan': None, 'used_pct': None, 'resets_at': None,
+                'reason': 'no sign-in in this profile'}
+    try:
+        return classify(read_limits(profile_env(name)))
+    except Exception as error:  # a failed probe must never stop the other profiles
+        return {'state': 'error', 'plan': None, 'used_pct': None, 'resets_at': None,
+                'reason': str(error)[:80] or type(error).__name__}
+
+
+def probe_all(config):
+    names = list(dict.fromkeys(config['order']))
+    if MAIN in names and not config['probe_main']:
+        names.remove(MAIN)
+    results = {}
+
+    def run(name):
+        results[name] = probe(name)
+
+    threads = [threading.Thread(target=run, args=(name,), daemon=True) for name in names]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return results
+
+
+def select(order, results, minimum):
+    """First profile in order that is signed in with at least `minimum` percent left."""
+    for name in order:
+        entry = results.get(name)
+        if entry and entry['state'] == 'ok' and name != MAIN and 100 - entry['used_pct'] >= minimum:
+            return name
+    return None
+
+
+def is_running(name):
+    """True when the process recorded for this profile is alive and is the app."""
+    try:
+        pid = int((profile_dir(name) / '.router.pid').read_text().strip())
+        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
+    except (OSError, ValueError):
+        return False
+    return str(profile_dir(name) / 'chromium').encode() in cmdline
+
+
+def window_ids(listing, target):
+    """Window ids whose WM class is exactly `target`, from `wmctrl -lpx` output.
+
+    Each line is: window id, desktop, pid, WM class, client machine, title. The
+    class itself contains a space ("chatgpt (/path/to/data).Chatgpt"), so the
+    columns cannot be split on whitespace.
+    """
+    pattern = re.compile(r'^(0x[0-9a-fA-F]+)\s+-?\d+\s+\d+\s+' + re.escape(target) + r'\s')
+    return [match.group(1) for match in map(pattern.match, listing.splitlines()) if match]
+
+
+def windows(name):
+    target = window_class(name)
+    if target is None:
+        return []
+    try:
+        listing = subprocess.run(['wmctrl', '-lpx'], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return window_ids(listing, target)
+
+
+def focus(name):
+    """Bring this profile's windows to the front. False when that could not be done."""
+    found = windows(name)
+    if not found:
+        return False
+    try:
+        for window in found:
+            subprocess.run(['wmctrl', '-i', '-a', window], check=True, timeout=5,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def launch(name, extra_args):
+    base = profile_dir(name)
+    for part in PARTS:
+        (base / part).mkdir(parents=True, exist_ok=True, mode=0o700)
+    # The profile's own data directory comes after extra_args, so a --user-data-dir there
+    # cannot override it: the app would then open in an existing browser session instead.
+    command = [APP, *extra_args, f'--user-data-dir={base / "chromium"}']
+    child = subprocess.Popen(command, env=profile_env(name), cwd=str(Path.home()), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    (base / '.router.pid').write_text(f'{child.pid}\n')
+    return child
+
+
+def wait_for_window(name, child, seconds=3.0):
+    """(window, died) after waiting up to `seconds` for a window of this profile's class:
+    whether one appeared, or the process ended first. Neither means the process is alive
+    without a window yet, which the tray case shows is not a failure."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if windows(name):
+            return True, False
+        try:
+            child.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            return False, True
+        if time.monotonic() >= deadline:
+            return False, False
+
+
+def when(timestamp):
+    return datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M') if timestamp else '-'
+
+
+def show(results, order, config):
+    """The table: allowance, and the cap with the share left at which the router passes
+    the account over ("moves on at": 100 minus its cap)."""
+    print('RANK  PROFILE  STATE       PLAN  USED  LEFT  CAP  MOVES ON AT  RESETS')
+    for rank, name in enumerate(order, 1):
+        entry = results.get(name, {'state': 'not probed', 'plan': None, 'used_pct': None, 'resets_at': None,
+                                   'reason': None})
+        left = f'{100 - entry["used_pct"]:.0f}%' if entry['state'] == 'ok' else '-'
+        used = f'{entry["used_pct"]:.0f}%' if entry['state'] == 'ok' else '-'
+        cap = cap_of(config, name)
+        note = '' if entry['state'] == 'ok' else '  ' + (entry.get('reason') or '')
+        print(f'{rank:<6}{name:<9}{entry["state"]:<12}{entry["plan"] or "-":<6}{used:<6}{left:<6}'
+              f'{f"{cap:g}%":<5}{f"{100 - cap:g}%":<13}{when(entry["resets_at"])}{note}')
+
+
+def rows_from_relay(config):
+    """Every profile in the order as the relay's own notes have it, or None when the relay
+    is not running. No worker is started for this; the relay reads allowances itself."""
+    if relay() is None:
+        return None
+    accounts = relay_accounts()
+    rows = {}
+    for name in list(dict.fromkeys(config['order'])):
+        account = accounts.get(name) or {}
+        ok = isinstance(account.get('used_pct'), (int, float)) and isinstance(account.get('updated_at'), (int, float))
+        rows[name] = {'state': 'ok' if ok else 'no reading', 'plan': account.get('plan'),
+                      'used_pct': account.get('used_pct') if ok else None,
+                      'resets_at': as_timestamp(account.get('resets_at')) if ok else None,
+                      'reason': None if ok else 'the relay has no reading for it yet',
+                      'limit_reached': bool(account.get('limit_reached')),
+                      'reset_credits': account.get('reset_credits') if type(account.get('reset_credits')) is int else 0,
+                      'updated_at': account.get('updated_at')}
+    return rows
+
+
+def rows_for_pill(results, order, config):
+    """The same results as JSON, one object per profile, with its window class, its cap
+    and the share left at which the router passes it over."""
+    rows = []
+    for name in order:
+        entry = dict(results.get(name) or {'state': 'not probed'})
+        cap = cap_of(config, name)
+        entry.update(name=name, window_class=window_class(name), cap=cap, moves_on_at=100 - cap)
+        entry.setdefault('reset_credits', entry.get('reset_count'))
+        entry.setdefault('limit_reached', entry.get('used_pct') is not None and entry['used_pct'] >= 100)
+        rows.append(entry)
+    return rows
+
+
+def relay():
+    """The running relay's details, or None. A leftover file whose process is gone or
+    was replaced by something else does not count."""
+    try:
+        info = json.loads((state_root() / 'relay.json').read_text())
+        parts = Path(f'/proc/{int(info["pid"])}/cmdline').read_bytes().split(b'\0')
+        if b'run' not in parts or not any(part.endswith(b'codex-relay') for part in parts):
+            return None
+        return info
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def relay_pin():
+    """Chromium's name for the relay's public key, so the app trusts only that key."""
+    folder = state_root() / 'relay'
+    steps = (['x509', '-in', str(folder / 'cert.pem'), '-pubkey', '-noout'], ['pkey', '-pubin', '-outform', 'der'],
+             ['dgst', '-sha256', '-binary'])
+    data = b''
+    for step in steps:
+        data = subprocess.run(['openssl', *step], input=data, capture_output=True, check=True).stdout
+    return base64.b64encode(data).decode()
+
+
+def start_relay():
+    """(why, line): start the sibling codex-relay and wait for it to listen. `why` is None
+    when the relay runs afterwards, and `line` is what it said. `why` set means it did not."""
+    try:
+        done = subprocess.run([sys.executable, '-I', RELAY, 'start'], capture_output=True, text=True, timeout=45)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f'codex-relay start could not be run ({type(error).__name__})', ''
+    if relay():
+        said = (done.stdout or '').strip().splitlines()
+        return None, said[-1] if said else 'codex-relay is running'
+    words = ((done.stdout or '') + (done.stderr or '')).strip().splitlines()
+    return 'codex-relay did not start' + (f' ({words[-1]})' if words else ''), ''
+
+
+# ---- the quota pill -------------------------------------------------------------------------------------
+# The pill is a convenience: routing works without it, so nothing here may stop the app.
+
+
+def pill_process(pid):
+    """True when that process id is a live process whose command line names the pill."""
+    try:
+        parts = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+    except OSError:
+        return False
+    return any(part.endswith(b'quota-pill') for part in parts)
+
+
+def pill_pid():
+    """The running pill's process id, or None. A leftover file whose process is gone or
+    was replaced by something else does not count."""
+    try:
+        pid = int((state_root() / '.pill.pid').read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if pill_process(pid) else None
+
+
+def pill_env():
+    """The environment the pill needs, and nothing it does not."""
+    keep = ('DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS',
+            'HOME', 'LANG', 'PATH', 'CHATGPT_ROUTER_HOME')
+    env = {key: os.environ[key] for key in keep if os.environ.get(key)}
+    env.setdefault('HOME', str(Path.home()))
+    env.setdefault('PATH', '/usr/bin:/bin')
+    return env
+
+
+def start_pill(env):
+    """(pid, None) when the pill came up, else (None, why). It runs in its own session.
+    The process-id file is written only once the pill has been seen alive."""
+    try:
+        child = subprocess.Popen([sys.executable, '-I', PILL], env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as error:
+        return None, f'the pill could not be started ({type(error).__name__})'
+    for _ in range(20):  # its name needs a moment to show up in /proc
+        if pill_process(child.pid):
+            (state_root() / '.pill.pid').write_text(f'{child.pid}\n')
+            return child.pid, None
+        time.sleep(0.1)
+    return None, 'the pill did not start (chatgpt-router doctor says what it needs)'
+
+
+def ensure_pill(config):
+    """(pid, note): the running pill's process id, or a note why there is none."""
+    if config.get('pill') is False:
+        return None, 'The pill is switched off in config.json ("pill": false).'
+    pid = pill_pid()
+    if pid:
+        return pid, None
+    if not os.environ.get('DISPLAY'):
+        return None, 'The pill is skipped: DISPLAY is not set.'
+    return start_pill(pill_env())
+
+
+def screen_note():
+    """'' when the screen can show the pill, otherwise what is in its way. Nothing is
+    imported while no display exists."""
+    if not os.environ.get('DISPLAY'):
+        return ''
+    try:
+        import gi
+        gi.require_version('Gdk', '3.0')
+        from gi.repository import Gdk
+    except Exception as error:  # PyGObject missing or broken: say so plainly
+        return f'GTK bindings cannot be imported ({type(error).__name__})'
+    try:
+        screen = Gdk.Screen.get_default()
+        if screen is None:
+            return 'GDK has no screen on this display'
+        if not screen.is_composited():
+            return 'the screen is not composited'
+    except Exception as error:
+        return f'GTK could not answer ({type(error).__name__})'
+    return ''
+
+
+def pill_needs():
+    """What the pill needs that is not there right now. A screen that is not composited
+    is not one of them: the pill starts and runs there, only its corners cannot be
+    transparent (doctor carries that as a note)."""
+    missing = []
+    if not os.environ.get('DISPLAY'):
+        missing.append('DISPLAY is not set')
+    for tool in ('xdotool', 'wmctrl'):
+        if shutil.which(tool) is None:
+            missing.append(f'{tool} is not installed')
+    note = screen_note()
+    if note and note != 'the screen is not composited':
+        missing.append(note)
+    return missing
+
+
+def pill_command(action, config):
+    """Report, start or stop the pill. The pill itself is the sibling script."""
+    pid = pill_pid()
+    if action == 'status':
+        print(f'The pill is running (pid {pid}).' if pid else 'The pill is not running.')
+        return 0
+    if action == 'stop':
+        if pid is None:
+            print('The pill is not running.')
+            return 0
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        for _ in range(40):
+            if pill_pid() is None:
+                break
+            time.sleep(0.05)
+        try:
+            (state_root() / '.pill.pid').unlink()
+        except OSError:
+            pass
+        print('Stopped the pill.')
+        return 0
+    if pid:
+        print(f'The pill is already running (pid {pid}).')
+        return 0
+    pid, note = ensure_pill(config)
+    if pid:
+        print(f'The pill is running (pid {pid}).')
+        return 0
+    print(note or 'The pill did not start.')
+    return 1
+
+
+# ---- doctor ---------------------------------------------------------------------------------------------
+# One line per part of the whole arrangement, each ok or needing attention, and nothing
+# started anywhere.
+
+
+def relay_accounts():
+    """The relay's own notes on every account, or {} (the relay writes them while it runs)."""
+    try:
+        accounts = json.loads((state_root() / 'relay-state.json').read_text()).get('accounts')
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return accounts if isinstance(accounts, dict) else {}
+
+
+def hours_left_of(token):
+    """Hours until this access token expires; None when it is not a JWT or has no expiry.
+    Only the expiry claim is decoded, in memory."""
+    parts = token.split('.')
+    if len(parts) != 3:
+        return None
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + '=' * (-len(parts[1]) % 4)))
+        return (claims['exp'] - time.time()) / 3600
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def sign_in_state(name):
+    """(present, hours left on its access token or None) for one profile. No part of the
+    token is ever printed."""
+    try:
+        tokens = json.loads((profile_dir(name) / 'codex' / 'auth.json').read_text()).get('tokens') or {}
+        token = tokens.get('access_token')
+    except (OSError, ValueError, AttributeError):
+        return False, None
+    return bool(token), hours_left_of(token) if token else None
+
+
+def cert_days_left():
+    """Whole days left on the relay's certificate, or None without one. The relay renews
+    its certificate only when it starts, within five days of expiry."""
+    path = state_root() / 'relay' / 'cert.pem'
+    try:
+        done = subprocess.run(['openssl', 'x509', '-in', str(path), '-noout', '-enddate'],
+                              capture_output=True, text=True, timeout=10, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r'notAfter=(.*)', done.stdout) if done.returncode == 0 else None
+    if not found:
+        return None
+    text = found.group(1).strip()
+    text = text[:-4] if text.endswith(' GMT') else text
+    try:
+        ends = datetime.strptime(text, '%b %d %H:%M:%S %Y')
+    except ValueError:
+        return None
+    return (ends - datetime.now(timezone.utc).replace(tzinfo=None)).days
+
+
+def session_process():
+    """(pid, key pinned) of the app the router started for the session, or (None, False).
+    Only the command line is read."""
+    try:
+        pid = int((state_root() / '.session.pid').read_text().strip())
+        command = Path(f'/proc/{pid}/cmdline').read_bytes()
+    except (OSError, ValueError):
+        return None, False
+    return pid, b'--ignore-certificate-errors-spki-list=' in command
+
+
+def routed_worker():
+    """True when the app's worker is running with the relay's address in its arguments.
+    Command lines only, never environments."""
+    for folder in Path('/proc').iterdir():
+        if not folder.name.isdigit():
+            continue
+        try:
+            command = (folder / 'cmdline').read_bytes()
+        except OSError:
+            continue
+        if WORKER.encode() in command and b'app-server' in command and b'chatgpt_base_url=' in command:
+            return True
+    return False
+
+
+def docker_image(image=None):
+    """(True, image) or (False, why): Docker and the offline-test image are there."""
+    try:
+        done = subprocess.run(['docker', 'image', 'inspect', image or TEST_IMAGE], capture_output=True, timeout=5)
+    except FileNotFoundError:
+        return False, 'docker is not installed'
+    except subprocess.SubprocessError as error:
+        return False, f'docker did not answer ({type(error).__name__})'
+    if done.returncode == 0:
+        return True, image or TEST_IMAGE
+    words = (done.stderr or b'').decode('utf-8', 'replace')
+    known = next((text for text in ('Cannot connect to the Docker daemon', 'permission denied')
+                  if text in words), None)
+    return False, known or f'docker answered {done.returncode}'
+
+
+def doctor(config):
+    """One line per part, each ok or needing attention; the last line says which. Returns
+    the exit code: 0 when everything is ok, 1 otherwise."""
+    now = time.time()
+    attention, lines = 0, []
+
+    def row(label, ok, text):
+        nonlocal attention
+        attention += 0 if ok else 1
+        lines.append(f'{label + ":":<18}{"ok" if ok else "needs attention"}, {text}')
+
+    info = relay()
+    accounts = relay_accounts()
+    if info:
+        stamps = [note.get('updated_at') for note in accounts.values()
+                  if isinstance(note, dict) and isinstance(note.get('updated_at'), (int, float))]
+        age = f'newest reading {max(0, int(now - max(stamps)))} s ago' if stamps else 'no readings yet'
+        row('relay', True, f'listening on 127.0.0.1:{info.get("port")}, {age}')
+    else:
+        row('relay', False, 'not running (start it with: codex-relay start)')
+    days = cert_days_left()
+    if days is None:
+        row('relay cert', False, 'no certificate yet (the relay makes one on its first start)')
+    elif days < 5:
+        row('relay cert', False, f'{days} days left (restart the relay to renew it)')
+    else:
+        row('relay cert', True, f'{days} days left')
+    installed = installed_version()
+    if build_fingerprint() is None:
+        row('app build', False, 'the app is not installed where the router expects it')
+    else:
+        entry, extra = on_record(build_fingerprint()), ''
+        candidate = candidate_version()
+        if candidate and candidate != installed:
+            extra = f'; next offered: {candidate}, {noted("candidate:" + candidate)}'
+        row('app build', bool(entry and entry.get('ok')), f'{installed or "?"}, {noted(build_fingerprint())}{extra}')
+    given = os.environ.get('CODEX_CLI_PATH')
+    if not Path(WRAPPER).exists():
+        row('worker stand-in', False, f'{WRAPPER} is missing')
+    elif given and given != WRAPPER:
+        row('worker stand-in', False, 'CODEX_CLI_PATH names another program')
+    else:
+        row('worker stand-in', True, f'in place, CODEX_CLI_PATH {"names it" if given else "is unset"}')
+    for name in list(dict.fromkeys(config['order'])):
+        cap = cap_of(config, name)
+        account = accounts.get(name) or {}
+        read = account.get('updated_at') if isinstance(account.get('updated_at'), (int, float)) else None
+        used = account.get('used_pct') if isinstance(account.get('used_pct'), (int, float)) else None
+        reading = (f'{used:.0f}% used, read {max(0, int(now - read))} s ago'
+                   if read and used is not None else 'no reading yet')
+        if name == MAIN:
+            if config.get('probe_main') or accounts.get(name):
+                row(f'profile {name}', True, f"the session's own account, {reading}, cap {cap:g}%")
+            continue
+        present, hours = sign_in_state(name)
+        if not present:
+            row(f'profile {name}', False, f'not signed in, {reading}, cap {cap:g}%')
+        elif hours is None:
+            row(f'profile {name}', True, f'signed in (its token carries no readable expiry), {reading}, cap {cap:g}%')
+        elif hours < 0:
+            row(f'profile {name}', True, f'signed in (its token ran out {-hours:.1f} h ago), {reading}, cap {cap:g}%')
+        else:
+            row(f'profile {name}', True, f'signed in (its token has {hours:.1f} h left), {reading}, cap {cap:g}%')
+    pid, pinned = session_process()
+    if pid is None:
+        row('session app', True, 'not running')
+    elif pinned:
+        row('session app', True, f'running (pid {pid}), key pinned, worker '
+              + ('routed' if routed_worker() else 'not routed yet'))
+    else:
+        row('session app', False, f'running (pid {pid}) but started without the router '
+                                   '(quit it fully and run: chatgpt-router session)')
+    pid = pill_pid()
+    if pid:
+        corners = (" (the screen is not composited: the pill's corners will not be transparent)"
+                   if screen_note() == 'the screen is not composited' else '')
+        row('pill', True, f'running (pid {pid})' + corners)
+    else:
+        missing = pill_needs()
+        row('pill', False, 'not running' + (f'; missing: {", ".join(missing)}' if missing
+                                            else ' (chatgpt-router pill start)'))
+    present, image = docker_image()
+    row('docker', present, f'the image {image} is present (the offline build test needs it)'
+        if present else f'{image} (the offline build test needs it)')
+    row('settings', True, ('routing on' if config.get('route') is not False else 'routing off ("route": false)')
+        + ', ' + ('build check on' if config.get('update_check') is not False
+                  else 'build check off ("update_check": false)'))
+    lines.append('all good' if not attention
+                 else f'{attention} item{"s" if attention != 1 else ""} need{"s" if attention == 1 else ""} attention')
+    print('\n'.join(lines))
+    return 0 if not attention else 1
+
+
+def chatgpt_windows():
+    """(window id, WM class) of every ChatGPT window on this display, or None when they
+    could not be listed (wmctrl missing or failing): that is not the same as none."""
+    try:
+        listing = subprocess.run(['wmctrl', '-lpx'], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = []
+    for line in listing.splitlines():
+        columns = line.split(None, 4)
+        if len(columns) == 5 and columns[3] == 'chatgpt' and columns[4].split(None, 1)[0].endswith('.Chatgpt'):
+            found.append((columns[0], f'chatgpt {columns[4].split(None, 1)[0]}'))
+    return found
+
+
+# ---- app updates -----------------------------------------------------------------------------------
+# The router relies on two details of the installed app: the app starts the worker it is told to
+# start, and that worker sends its backend traffic to the address it is given, trusting the
+# certificate it is given. An app update may change either. So a build the router has not seen
+# is tested for both offline, in a container without network, before the app is routed through.
+
+
+def build_fingerprint(folder=None):
+    """Which build this is: size and modification time of the files the router depends on."""
+    folder = Path(folder or APP_DIR)
+    marks = {}
+    for name in BUILD_FILES:
+        try:
+            status = (folder / name).stat()
+        except OSError:
+            return None
+        marks[name] = [status.st_size, status.st_mtime_ns]
+    return hashlib.sha256(json.dumps(marks, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def installed_version():
+    """The package version of the installed app, or None when it cannot be read."""
+    try:
+        return subprocess.run(['dpkg-query', '-W', '-f=${Version}', 'chatgpt'], capture_output=True, text=True,
+                              timeout=20).stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def parse_candidate(text):
+    """The version apt-cache policy names as its candidate, or None."""
+    found = re.search(r'^\s*Candidate:\s*(\S+)', text, re.M)
+    return found.group(1) if found and found.group(1) != '(none)' else None
+
+
+def candidate_version():
+    """The build the package manager would install next, from the lists it already has."""
+    try:
+        return parse_candidate(subprocess.run(['apt-cache', 'policy', 'chatgpt'], capture_output=True, text=True,
+                                              timeout=20).stdout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def verifications():
+    """What is on record per build fingerprint, newest kept to ten builds."""
+    try:
+        store = json.loads((state_root() / VERIFIED).read_text())
+    except (OSError, ValueError):
+        return {}
+    return store if isinstance(store, dict) else {}
+
+
+def keep_verifications(store):
+    """Write what is on record in one step, the way config.json is written, so two writers
+    (this router and the relay's watcher) cannot leave a half file behind."""
+    state_root().mkdir(parents=True, exist_ok=True)
+    path = state_root() / VERIFIED
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(store, indent=1) + '\n')
+    temporary.replace(path)
+
+
+def record(fingerprint, entry):
+    store = verifications()
+    store[fingerprint] = dict(entry, at=time.time())
+    for key in sorted(store, key=lambda name: (store[name] or {}).get('at', 0))[:-10]:
+        del store[key]
+    keep_verifications(store)
+
+
+def on_record(fingerprint):
+    """The conclusive verdict on record for a build, or None."""
+    entry = verifications().get(fingerprint)
+    return entry if isinstance(entry, dict) and entry.get('tested') is True else None
+
+
+def first_sign_in(config):
+    """The first ranked profile's sign-in file as read, or None: no extra account is signed in.
+
+    It is only passed on to the offline test, which has no network to send it anywhere.
+    """
+    for name in config['order']:
+        if name != MAIN:
+            try:
+                content = (profile_dir(name) / 'codex' / 'auth.json').read_bytes()
+            except OSError:
+                continue
+            if content.strip():
+                return content
+    return None
+
+
+PROBE_SCRIPT = ('umask 077; mkdir -p "$HOME/sign-in" && cat > "$HOME/sign-in/auth.json" || exit 1; '
+                '[ -s "$HOME/sign-in/auth.json" ] && export PROBE_SIGN_IN="$HOME/sign-in/auth.json"; '
+                'exec timeout 240 /usr/bin/xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" '
+                '/usr/bin/python3 -I -u /probe/update_probe.py')
+
+
+def run_probe(folder, sign_in):
+    """The offline test's verdict on the build in `folder` (see tests/update_probe.py).
+
+    Its own words for what went wrong when it could not run.
+    """
+    here = Path(__file__).resolve().parent
+    folder = Path(folder).resolve()
+    command = ['docker', 'run', '--rm', '-i', '--network', 'none', '--security-opt', 'no-new-privileges',
+               '-v', f'{folder}:/usr/lib/chatgpt:ro',
+               '-v', f'{here / "codex-relay"}:/probe/codex-relay:ro',
+               '-v', f'{here / "tests" / "update_probe.py"}:/probe/update_probe.py:ro',
+               '--entrypoint', '/bin/sh', TEST_IMAGE, '-c', PROBE_SCRIPT]
+    try:
+        done = subprocess.run(command, input=sign_in or b'', capture_output=True, timeout=420)
+    except FileNotFoundError:
+        return {'why': 'Docker is not installed, so the build cannot be tested offline.'}
+    except subprocess.TimeoutExpired:
+        return {'why': 'The offline test of the build did not finish in time.'}
+    for line in done.stdout.decode('utf-8', 'replace').splitlines():
+        if line.startswith('UPDATE_PROBE '):
+            try:
+                verdict = json.loads(line[len('UPDATE_PROBE '):])
+            except ValueError:
+                break
+            if isinstance(verdict, dict):
+                return verdict
+    missing = (done.stderr or b'').decode('utf-8', 'replace')
+    known = next((text for text in ('No such image', 'permission denied', 'Cannot connect to the Docker daemon',
+                                    'is not a directory', 'are you trying to mount') if text in missing), None)
+    return {'why': f'The offline test could not start ({known}).' if known else 'The offline test gave no verdict.'}
+
+
+def entry_for(verdict, with_sign_in):
+    """What is put on record for a build from the test's verdict.
+
+    `tested` says whether the verdict is conclusive. A build is only called bad when the
+    test ran with a signed-in account; without one, the worker half cannot be judged.
+    """
+    common = {'version': None, 'worker': str(verdict.get('worker_version') or '')[:60] or None}
+    if verdict.get('ok') is True:
+        return dict(common, ok=True, tested=True, why='')
+    missing = verdict.get('missing_libraries') or []
+    if missing:
+        return dict(common, ok=False, tested=False, why='the test image lacks libraries this build needs: '
+                 + ', '.join(str(name) for name in missing[:4]))
+    if verdict.get('why'):
+        return dict(common, ok=False, tested=False, why=verdict['why'])
+    refused = [answer for answer in verdict.get('worker_answers') or []
+               if 'authentication required' in str(answer.get('error', ''))]
+    if not with_sign_in:
+        return dict(common, ok=False, tested=False,
+                    why='no extra account is signed in, so the worker half of the test could not run')
+    if refused and verdict.get('worker_reaches_given_address') is not True:
+        return dict(common, ok=False, tested=False,
+                    why='the worker did not accept the sign-in the test was given (expired or signed out); '
+                        'sign that account in again and retry')
+    faults = []
+    if verdict.get('app_starts_named_worker') is not True:
+        faults.append('the app no longer starts the worker it is given')
+    if verdict.get('worker_reaches_given_address') is not True:
+        faults.append('the worker no longer sends its traffic to the address it is given')
+    return dict(common, ok=False, tested=True, why='; '.join(faults) or 'the offline test did not pass')
+
+
+def check(config, folder=None, sign_in=None, version=None, alias=None):
+    """Test one build offline and put the verdict on record for it.
+
+    `sign_in` is the content of a sign-in file to test with. By default it is the first ranked
+    profile's own; `b''` asks for none. `alias` is a second name to put the verdict under, for a
+    build that is not the installed one. Returns the entry put on record.
+    """
+    folder = Path(folder or APP_DIR)
+    sign_in = first_sign_in(config) if sign_in is None else (sign_in or None)
+    fingerprint = build_fingerprint(folder)
+    entry = entry_for(run_probe(folder, sign_in), sign_in is not None)
+    entry['version'] = version or (installed_version() if folder.resolve() == Path(APP_DIR).resolve() else None)
+    for name in (fingerprint, alias):
+        if name:
+            record(name, entry)
+    return entry
+
+
+def unpack_candidate(version):
+    """(temporary folder, the candidate build's app folder) or (None, why).
+
+    Downloads the package the package manager would install and unpacks it. Nothing is
+    installed and no administrator rights are needed.
+    """
+    folder = tempfile.mkdtemp(prefix='codex-router-candidate-')
+    try:
+        done = subprocess.run(['apt-get', 'download', f'chatgpt={version}'], cwd=folder, capture_output=True,
+                              text=True, timeout=3600)
+        package = next(Path(folder).glob('chatgpt_*.deb'), None)
+        if done.returncode or package is None:
+            shutil.rmtree(folder, ignore_errors=True)
+            return None, f'build {version} could not be downloaded (the package lists may be out of date)'
+        unpacked = subprocess.run(['dpkg-deb', '-x', str(package), str(Path(folder) / 'build')],
+                                  capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        shutil.rmtree(folder, ignore_errors=True)
+        return None, f'build {version} could not be downloaded or unpacked'
+    if unpacked.returncode or not (Path(folder) / 'build' / 'usr' / 'lib' / 'chatgpt').is_dir():
+        shutil.rmtree(folder, ignore_errors=True)
+        return None, f'build {version} could not be unpacked'
+    return folder, Path(folder) / 'build' / 'usr' / 'lib' / 'chatgpt'
+
+
+# ---- the app's own signed feed --------------------------------------------------------------------------
+# `apt-get download` only knows the versions the package manager's lists already carry, and
+# refreshing those needs an administrator. The deb822 source file says where the app's own
+# feed lives, and that feed signs its index: read it, check the signature with gpgv, and the
+# offered chatgpt package is there without root and without the lists.
+
+
+def parse_sources(text):
+    """The deb822 stanza that provides the app, or None:
+    {'uris': [...], 'suite', 'component', 'arch', 'signed_by'}."""
+    for stanza in re.split(r'\n\s*\n', text):
+        fields = {}
+        for line in stanza.splitlines():
+            name, colon, value = line.partition(':')
+            if colon and not line.startswith((' ', '\t')):
+                fields[name.strip()] = value.strip()
+        if fields.get('X-Repolib-Name') != FEED_SOURCE:
+            continue
+        uris, suites = (fields.get('URIs') or '').split(), (fields.get('Suites') or '').split()
+        parts, archs = (fields.get('Components') or '').split(), (fields.get('Architectures') or '').split()
+        if uris and suites and parts and archs and fields.get('Signed-By'):
+            return {'uris': uris, 'suite': suites[0], 'component': parts[0], 'arch': archs[0],
+                    'signed_by': fields['Signed-By']}
+    return None
+
+
+def chatgpt_source(pattern=SOURCES):
+    """The app's own apt source from the deb822 files under /etc/apt/sources.list.d, or None."""
+    for path in sorted(glob.glob(pattern)):
+        try:
+            found = parse_sources(Path(path).read_text())
+        except OSError:
+            continue
+        if found:
+            return found
+    return None
+
+
+def clearsigned_body(text):
+    """The signed text of an InRelease document, without its armor and its signature."""
+    cut = text.find('-----BEGIN PGP SIGNATURE-----')
+    if cut >= 0:
+        text = text[:cut]
+    if text.startswith('-----BEGIN PGP SIGNED MESSAGE-----'):
+        head = text.find('\n\n')
+        text = text[head + 2:] if head >= 0 else ''
+    return text
+
+
+def parse_release(text, component, arch):
+    """[(sha256, size, suffix)] for the package index this signed release lists, in the
+    order it lists them. suffix is '', '.gz' or '.xz'."""
+    wanted = f'{component}/binary-{arch}/Packages'
+    found = []
+    for match in re.finditer(r'^\s+([0-9a-f]{64})[ \t]+(\d+)[ \t]+(\S+)\s*$', text, re.M):
+        sha, size, name = match.groups()
+        suffix = name[len(wanted):] if name.startswith(wanted) else None
+        if suffix in ('', '.gz', '.xz'):
+            found.append((sha, int(size), suffix))
+    return found
+
+
+def parse_packages(text):
+    """{version: {'filename', 'sha256', 'size'}} for the app's stanzas in a package index."""
+    entries = {}
+    for stanza in text.split('\n\n'):
+        fields = {}
+        for line in stanza.splitlines():
+            name, colon, value = line.partition(':')
+            if colon and not line.startswith((' ', '\t')):
+                fields[name.strip()] = value.strip()
+        if fields.get('Package') != 'chatgpt' or fields.get('Architecture') not in ('amd64', 'all'):
+            continue
+        version, filename, sha = fields.get('Version'), fields.get('Filename'), fields.get('SHA256')
+        try:
+            size = int(fields.get('Size'))
+        except (TypeError, ValueError):
+            continue
+        if (not version or not filename or not re.fullmatch(r'[0-9a-f]{64}', sha or '')
+                or not re.fullmatch(r'[A-Za-z0-9._+/-]+', filename) or '..' in filename or filename.startswith('/')
+                or not 0 < size <= PACKAGE_LIMIT):
+            continue
+        entries[version] = {'filename': filename, 'sha256': sha, 'size': size}
+    return entries
+
+
+def newer(version, than):
+    """True when `version` is newer than `than`, the way the package manager orders versions."""
+    try:
+        return subprocess.run(['dpkg', '--compare-versions', version, 'gt', than],
+                              capture_output=True).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return version > than
+
+
+def newest(entries):
+    """The newest version among a package index's entries."""
+    best = None
+    for version in entries:
+        if best is None or newer(version, best):
+            best = version
+    return best
+
+
+def read_feed(source, fetch, verify):
+    """(entry, None) or (None, why): the app's package as its own signed feed offers it.
+    `fetch(url, maximum)` returns at most that many bytes (raising OSError or ValueError);
+    `verify(keyring, data)` returns '' when the data carries a signature that keyring trusts."""
+    why = None
+    for uri in source['uris']:
+        base = f'{uri.rstrip("/")}/dists/{source["suite"]}'
+        try:
+            release = fetch(f'{base}/InRelease', RELEASE_LIMIT)
+        except (OSError, ValueError) as error:
+            why = f'could not read the feed index ({error})'
+            continue
+        why = verify(source['signed_by'], release)
+        if why:  # a signature that does not verify is a finding, not a mirror to try again
+            return None, why
+        listed = parse_release(clearsigned_body(release.decode('utf-8', 'replace')), source['component'], source['arch'])
+        if not listed:
+            why = 'the signed release lists no package index for this machine'
+            continue
+        sha, size, suffix = listed[0]
+        try:
+            data = fetch(f'{base}/{source["component"]}/binary-{source["arch"]}/Packages{suffix}', size + 1)
+        except (OSError, ValueError) as error:
+            why = f'could not read the package index ({error})'
+            continue
+        if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+            return None, 'the package index does not match the signed release'
+        text = unpack_index(data, suffix)
+        if text is None:
+            return None, f'the package index is not the {suffix or "plain"} file the release lists'
+        entries = parse_packages(text)
+        if not entries:
+            return None, 'the verified feed offers no chatgpt package'
+        version = newest(entries)
+        row = entries[version]
+        return {'version': version, 'url': f'{uri.rstrip("/")}/{row["filename"]}',
+                'sha256': row['sha256'], 'size': row['size']}, None
+    return None, why or 'the feed could not be read'
+
+
+def unpack_index(data, suffix):
+    """The text of a package index, or None when it is not the kind of file `suffix` says."""
+    try:
+        if suffix == '.gz':
+            return gzip.decompress(data).decode('utf-8', 'replace')
+        if suffix == '.xz':
+            return lzma.decompress(data).decode('utf-8', 'replace')
+        return data.decode('utf-8', 'replace')
+    except (OSError, ValueError, lzma.LZMAError):
+        return None
+
+
+class SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is followed only inside the host it came from."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            raise urllib.error.HTTPError(req.full_url, code, 'the feed redirected to another host', headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def feed_opener():
+    """A client for the feed: no proxy settings are honored, and a generic client name is
+    the only thing sent besides the request itself."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), SameHostRedirect)
+    opener.addheaders = [('User-Agent', CLIENT)]
+    return opener
+
+
+def fetch_url(url, maximum):
+    """At most `maximum` bytes from `url`. Raises OSError on network trouble, ValueError
+    when there are more bytes than that."""
+    with feed_opener().open(url, timeout=60) as response:
+        data = response.read(maximum + 1)
+    if len(data) > maximum:
+        raise ValueError(f'{url} is larger than expected')
+    return data
+
+
+def verify_release(keyring, data):
+    """'' when `data` (an InRelease document) is signed by the key in `keyring`, else why not."""
+    if not Path(keyring).exists():
+        return f'the signing key {keyring} is missing'
+    with tempfile.TemporaryDirectory(prefix='chatgpt-router-feed-') as folder:
+        document = Path(folder) / 'InRelease'
+        document.write_bytes(data)
+        try:
+            done = subprocess.run(['gpgv', '--keyring', keyring, str(document)], capture_output=True, timeout=30)
+        except FileNotFoundError:
+            return 'gpgv is not installed'
+        except (OSError, subprocess.SubprocessError) as error:
+            return f'gpgv could not be run ({type(error).__name__})'
+    return '' if done.returncode == 0 else 'the feed index is not signed by the key this machine trusts'
+
+
+def feed_candidate():
+    """The app's package as its own signed feed offers it: (entry, None) or (None, why)."""
+    source = chatgpt_source()
+    if source is None:
+        return None, f'no apt source named {FEED_SOURCE} was found under /etc/apt/sources.list.d'
+    return read_feed(source, fetch_url, verify_release)
+
+
+def download_checked(url, target, sha256, size, opener=None):
+    """Fetch `url` into `target`, refusing anything but exactly `size` bytes whose SHA-256
+    is `sha256`. Raises OSError on network trouble, ValueError when it does not match;
+    nothing is left behind either way."""
+    part = target.with_name(target.name + '.part')
+    part.unlink(missing_ok=True)
+    digest, total = hashlib.sha256(), 0
+    try:
+        with (opener or feed_opener()).open(url, timeout=120) as response, part.open('xb') as handle:
+            while chunk := response.read(1024 * 1024):
+                total += len(chunk)
+                if total > size:
+                    raise ValueError('larger than the feed says')
+                digest.update(chunk)
+                handle.write(chunk)
+        if total != size or digest.hexdigest() != sha256:
+            raise ValueError('does not match the feed')
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    os.replace(part, target)
+
+
+def unpack_from_feed(url, sha256, size):
+    """(temporary folder, the build's app folder) or (None, why): the offered package, its
+    hash checked against the verified index before anything is unpacked. Nothing is installed."""
+    folder = tempfile.mkdtemp(prefix='codex-router-candidate-')
+    try:
+        download_checked(url, Path(folder) / 'package.deb', sha256, size)
+        unpacked = subprocess.run(['dpkg-deb', '-x', str(Path(folder) / 'package.deb'), str(Path(folder) / 'build')],
+                                  capture_output=True, text=True, timeout=600)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        shutil.rmtree(folder, ignore_errors=True)
+        return None, f'build could not be downloaded through the feed ({error})'
+    if unpacked.returncode or not (Path(folder) / 'build' / 'usr' / 'lib' / 'chatgpt').is_dir():
+        shutil.rmtree(folder, ignore_errors=True)
+        return None, 'build could not be unpacked'
+    return folder, Path(folder) / 'build' / 'usr' / 'lib' / 'chatgpt'
+
+
+def noted(fingerprint):
+    """One line for what is on record for a build."""
+    if not fingerprint:
+        return 'the app is not installed where the router expects it'
+    entry = on_record(fingerprint)
+    if entry is not None:
+        when = datetime.fromtimestamp(entry.get('at', 0)).strftime('%Y-%m-%d %H:%M')
+        return f"{'ok for routing' if entry.get('ok') else 'not ok for routing: ' + str(entry.get('why'))} (tested {when})"
+    inconclusive = verifications().get(fingerprint)
+    if isinstance(inconclusive, dict):
+        when = datetime.fromtimestamp(inconclusive.get('at', 0)).strftime('%Y-%m-%d %H:%M')
+        return f'could not be tested: {inconclusive.get("why")} (at {when})'
+    return 'not tested yet'
+
+
+def update_status(feed=False):
+    """(text, ok): what is on record for the installed and the next build. `ok` is false when
+    the installed build is on record as not ok for routing, and also, with `feed`, when the
+    feed could not be read; the rest stays instant."""
+    entry = on_record(build_fingerprint())
+    ok = entry is None or entry.get('ok') is True
+    lines = [f'Installed build  {installed_version() or "?"}  {noted(build_fingerprint())}']
+    candidate = candidate_version()
+    if candidate and candidate != installed_version():
+        lines.append(f'Next build       {candidate}  {noted("candidate:" + candidate)}  (chatgpt-router update check --candidate)')
+    if not feed:
+        return '\n'.join(lines), ok
+    offered, why = feed_candidate()
+    if offered:
+        lines.append(f'Feed offers      {offered["version"]}  {noted("candidate:" + offered["version"])}  '
+                     '(read through the signed feed)')
+        return '\n'.join(lines), ok
+    lines.append(f'Feed offers      nothing: {why}')
+    return '\n'.join(lines), False
+
+
+def edit_config(change):
+    """Apply `change` to config.json (a function that takes the loaded object and returns
+    it changed), keeping every other key. The file is written in one step."""
+    path = state_root() / 'config.json'
+    try:
+        config = json.loads(path.read_text()) if path.exists() else {}
+    except ValueError:
+        raise SystemExit(f'{path} is not valid JSON.')
+    if not isinstance(config, dict):
+        raise SystemExit(f'{path} must contain a JSON object.')
+    config = change(config) or config
+    state_root().mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(config, indent=1) + '\n')
+    temporary.replace(path)
+    return config
+
+
+def set_cap(name, percent):
+    """Write the cap for one account into config.json. It applies from the next request on.
+
+    A cap is the share of the weekly allowance at which the account is passed over;
+    100 is the default, which means never, so setting it removes the account's own
+    entry. The relay reads the file again by itself.
+    """
+    if not 0 <= percent <= 100:
+        raise SystemExit('A cap is a percentage between 0 and 100.')
+
+    def change(config):
+        if percent == 100:
+            caps = config.get('caps')
+            if isinstance(caps, dict):
+                caps.pop(name, None)
+                if not caps:
+                    del config['caps']
+        else:
+            config.setdefault('caps', {})[name] = percent
+        return config
+
+    edit_config(change)
+    if percent == 100:
+        return f'{name} has no cap of its own any more: the default (100, never) applies to it.'
+    return f'{name} is passed over once it has used {percent:g}% of its weekly allowance. It applies from the next request on.'
+
+
+def cap_of(config, name):
+    """The share of the weekly allowance at which this account is passed over (100: never)."""
+    value = (config.get('caps') or {}).get(name, config.get('cap_pct', 100))
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 100 else 100
+
+
+def set_update_check(value):
+    """Write "update_check" into config.json, keeping the rest of the file."""
+    edit_config(lambda config: config.__setitem__('update_check', value) or config)
+    return ('The offline build check is on: a build the router has not seen is tested before '
+            'anything is routed through it. It applies from the next session on.'
+            if value else
+            'The offline build check is off: session starts the app without the offline test '
+            '("update_check": false).')
+
+
+def seed_reading(name, percent, resets_at, order):
+    """Note a quota reading nothing else has reported yet, as seed.json for the relay.
+    The relay applies the file at its next decision and renames it, so the reading
+    stands as that account's current one until its own worker reports again.
+
+    `resets_at` is unix seconds or None. Returns (exit code, one line); a name outside
+    `order` or a percentage outside 0 to 100 writes nothing and says so with 2.
+    """
+    if name not in order:
+        return 2, f'"{name}" is not a ranked account. Add it to "order" in config.json first.'
+    if not 0 <= percent <= 100:
+        return 2, 'A percentage between 0 and 100.'
+    path = state_root() / 'seed.json'
+    state_root().mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps({'name': name, 'used_pct': percent, 'resets_at': resets_at}) + '\n')
+    temporary.replace(path)
+    return 0, (f'Noted by hand: {name} {percent:g}% used. The relay takes it as its current '
+              "reading until the account's own worker reports again.")
+
+
+NAME = re.compile(r'[a-z0-9_-]{1,32}')
+
+
+def valid_name(name):
+    """True for a name a profile may carry: up to 32 of lowercase letters, digits, - and _;
+    never "main", and never anything that could be read as a path."""
+    return bool(NAME.fullmatch(name)) and name != MAIN
+
+
+def add_profile(name, config):
+    """A new profile: its folders, a place in the order before the main account, and its
+    own window for signing in. The sign-in happens inside that window."""
+    if not valid_name(name):
+        raise SystemExit('A profile name is up to 32 characters of lowercase letters, digits, - and _, '
+                         'and not "main".')
+    if name not in config['order']:
+        def change(loaded):
+            order = loaded.setdefault('order', [])
+            if name not in order:
+                position = order.index(MAIN) if MAIN in order else len(order)
+                order.insert(position, name)
+            return loaded
+        edit_config(change)
+    for part in PARTS:
+        (profile_dir(name) / part).mkdir(parents=True, exist_ok=True, mode=0o700)
+    code, message = open_profile(name, config, False, added=True)
+    print(message)
+    if code == 0:
+        print(f'Sign in to ChatGPT inside that window; the sign-in stays in profile "{name}". '
+              f'To take the profile back out: chatgpt-router remove {name}')
+    return code
+
+
+def remove_profile(name, config):
+    """Take a profile out of the order and move its folder aside under removed/ (reversible:
+    move the folder back to profiles/<name> and add the name to "order" again)."""
+    if not valid_name(name):
+        raise SystemExit('A profile name is up to 32 characters of lowercase letters, digits, - and _, '
+                         'and not "main".')
+    if windows(name) or is_running(name):
+        print(f'The window or the recorded process of "{name}" is still running. Quit it fully first.')
+        return 2
+    base = profile_dir(name)
+    if not base.exists() and name not in config['order']:
+        print(f'There is no profile "{name}".')
+        return 1
+    position = config['order'].index(name) if name in config['order'] else None
+    if position is not None:  # the order is edited first, so a config gone bad stops the move
+        def take_out(loaded):
+            order = loaded.setdefault('order', [])
+            while name in order:
+                order.remove(name)
+            return loaded
+        edit_config(take_out)
+    moved = None
+    if base.exists():
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        moved = state_root() / 'removed' / f'{name}-{stamp}'
+        moved.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.move(str(base), str(moved))
+        except OSError as error:
+            if position is not None:  # its folder stayed, so the name goes back where it was
+                def put_back(loaded):
+                    order = loaded.setdefault('order', [])
+                    if name not in order:
+                        order.insert(min(position, len(order)), name)
+                    return loaded
+                edit_config(put_back)
+            print(f'The folder of "{name}" could not be moved aside ({type(error).__name__}). '
+                  'The profile is unchanged.')
+            return 1
+    print(f'"{name}" is out of the order' + (f' and its folder is at {moved}.' if moved else '.')
+          + ' Move the folder back to profiles/' + name + ' to undo this.')
+    return 0
+
+
+def sign_in_from(option):
+    """The content of the sign-in file named on the command line.
+
+    None keeps the default (the first ranked profile's own); `-` reads standard input, for a
+    sign-in that lives somewhere else and is piped in.
+    """
+    if option is None:
+        return None
+    return sys.stdin.buffer.read() if option == '-' else Path(option).read_bytes()
+
+
+def watcher_line(ok, tested, installed, offered, why):
+    """One line for a watcher: the verdict as one JSON object. No other output is printed."""
+    print('UPDATE_CHECK ' + json.dumps({'ok': ok, 'tested': tested, 'installed': installed,
+                                        'offered': offered, 'why': why}))
+
+
+def verdict_code(entry):
+    """0 when the build is ok for routing, 1 when it is conclusively not, 2 when the test
+    could not say."""
+    if entry.get('ok') is True:
+        return 0
+    return 1 if entry.get('tested') is True else 2
+
+
+def entry_view(entry):
+    """(ok, tested) as the watcher line wants them: ok is only claimed when the test said so."""
+    tested = entry.get('tested') is True
+    return (entry.get('ok') if tested else None), tested
+
+
+def update_check(config, candidate, sign_in, retry=False, quiet=False):
+    """Test a build offline and say what was found. 0 when the build is ok for routing,
+    1 when it is conclusively not, 2 when it could not be tested.
+
+    Without `candidate` that is the installed build. With it, the one the app's own signed
+    feed offers, falling back to the package manager's lists and saying which was used; a
+    version conclusively on record is not downloaded again unless `retry` is given, and an
+    inconclusive record older than an hour is tried again. `quiet` prints exactly one
+    UPDATE_CHECK line for a watcher instead of the human sentences.
+    """
+    installed = installed_version()
+    if not candidate:
+        entry = check(config, sign_in=sign_in_from(sign_in))
+        if quiet:
+            ok, tested = entry_view(entry)
+            watcher_line(ok, tested, installed, None, str(entry.get('why') or ''))
+            return verdict_code(entry)
+        print(f'Installed build  {installed or "?"}  {noted(build_fingerprint())}')
+        return verdict_code(entry)
+    offered, feed_why = feed_candidate()
+    version = offered['version'] if offered else candidate_version()
+    if not version:
+        why = (f'no next build could be looked up: the feed could not be used ({feed_why}) '
+               "and the package manager's lists name no candidate")
+        if quiet:
+            watcher_line(None, False, installed, None, why)
+        else:
+            print(f'No next build could be looked up: the feed could not be used ({feed_why}) '
+                  "and the package manager's lists name no candidate.")
+        return 2
+    if version == installed:
+        if quiet:
+            watcher_line(True, False, installed, None, 'no other build is on offer')
+            return 0
+        print('No other build is on offer: the feed offers the installed one as current.'
+              if offered else 'No other build is on offer: the package manager lists the installed one as current.')
+        return 0
+    known = verifications().get('candidate:' + version)
+    if known is not None and not retry:
+        entry = known if isinstance(known, dict) else {}
+        at = entry.get('at') if isinstance(entry.get('at'), (int, float)) else 0
+        if entry.get('tested') is True or time.time() - at < 3600:
+            # only a conclusive record blocks; a fresh inconclusive one waits out the hour
+            if quiet:
+                ok, tested = entry_view(entry)
+                watcher_line(ok, tested, installed, version, str(entry.get('why') or '') + ' (already on record)')
+                return verdict_code(entry)
+            print(f'Next build       {version}  {noted("candidate:" + version)}  (already on record; '
+                  'chatgpt-router update check --candidate --retry tests it once more)')
+            return verdict_code(entry)
+    if offered:
+        folder, build = unpack_from_feed(offered['url'], offered['sha256'], offered['size'])
+        via = 'the signed feed'
+    else:
+        folder, build = unpack_candidate(version)
+        via = "the package manager's lists"
+    if folder is None:
+        if quiet:
+            watcher_line(None, False, installed, version, build)
+            return 2
+        print(f'Next build       {version}  could not be tested: {build}')
+        return 2
+    try:
+        entry = check(config, folder=build, sign_in=sign_in_from(sign_in), version=version,
+                      alias='candidate:' + version)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    if quiet:
+        ok, tested = entry_view(entry)
+        watcher_line(ok, tested, installed, version, str(entry.get('why') or ''))
+        return verdict_code(entry)
+    note = f'downloaded through {via}'
+    if not offered:
+        note += f' (the feed could not be used: {feed_why})'
+    print(f'Next build       {version}  {noted("candidate:" + version)}  ({note})')
+    return verdict_code(entry)
+
+
+def update_retry(config, sign_in):
+    """Drop the record of the installed build and test it again, as `update check` does."""
+    fingerprint = build_fingerprint()
+    store = verifications()
+    if fingerprint and fingerprint in store:
+        del store[fingerprint]
+        keep_verifications(store)
+    return update_check(config, False, sign_in)
+
+
+def update_guard(config, quiet=False):
+    """None when the installed build is on record as good for routing, else a sentence why it is not.
+
+    A build without a conclusive record is tested once, offline, right here. A build on record
+    as bad is not tested again: the app then starts as it would without the router.
+    "update_check": false in config.json turns all of this off.
+    """
+    fingerprint = build_fingerprint()
+    if fingerprint is None:
+        return 'the app is not installed where the router expects it'
+    entry = verifications().get(fingerprint)
+    if isinstance(entry, dict) and entry.get('ok') is True:
+        return None
+    if config.get('update_check') is False:
+        return None
+    if isinstance(entry, dict) and entry.get('tested') is True:
+        return 'its build is on record as ' + str(entry.get('why'))
+    if not quiet:
+        print('Testing the installed app build offline before routing through it (about a minute)...', flush=True)
+    entry = check(config)
+    return None if entry.get('ok') is True else 'its build is not verified for routing: ' + str(entry.get('why'))
+
+
+def open_session(config, dry_run):
+    """Bring everything up and start the app on the default profile with routing.
+
+    In order: the relay (started here when it is not running), the offline build check,
+    the pill (unless config.json switches it off, or there is no display), then the app
+    exactly as before. An app that is already open was started without the relay's key
+    pinned and would be left unable to load its settings, so it must be closed first.
+
+    A relay that cannot be started, a build that is not verified for routing (see
+    update_guard) or "route": false in config.json gets the app started exactly as without
+    the router, and that is reported. `dry_run` reports every step and starts nothing.
+    """
+    steps = []
+    router_classes = {window_class(name) for name in config['order']} - {None}
+    listing = chatgpt_windows()
+    if listing is None:
+        return 2, ('The open ChatGPT windows could not be listed (wmctrl could not be run), so the app was not '
+                   'started: a window the router did not start would be left broken.')
+    foreign = [window for window, klass in listing if klass not in router_classes]
+    if foreign:
+        return 2, 'A ChatGPT window is already open that the router did not start. Quit it fully first.'
+    info = relay()
+    if info is None:
+        if not dry_run:
+            why, line = start_relay()
+            if why:
+                environment = dict(os.environ)
+                for name in ('CODEX_CLI_PATH', 'CODEX_WORKER_ROUTE'):  # as if the router were not there
+                    environment.pop(name, None)
+                try:
+                    child = subprocess.Popen([APP, *config['extra_args']], env=environment, cwd=str(Path.home()),
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, start_new_session=True)
+                except OSError as error:
+                    return 1, f'The app could not be started: {error}'
+                (state_root() / '.session.pid').write_text(f'{child.pid}\n')
+                return 3, (f'Started the app without routing, because {why}. It works on its own sign-in as '
+                           'usual. Start the relay with: codex-relay start, then run chatgpt-router session again.')
+            info = relay()
+            if line:
+                steps.append(line)
+        else:
+            steps.append('Would start the relay (codex-relay start).')
+    elif dry_run:
+        steps.append(f'The relay is running on 127.0.0.1:{info.get("port")}.')
+    if dry_run:
+        if config.get('route') is False:
+            steps.append('The app would start without routing: routing is switched off in config.json '
+                         '("route": false).')
+        elif config.get('update_check') is False:
+            steps.append('The offline build test would be skipped: it is switched off in config.json '
+                         '("update_check": false).')
+        else:
+            entry = on_record(build_fingerprint())
+            steps.append('The installed build is on record as ok for routing.' if entry and entry.get('ok')
+                         else 'The installed build would be tested offline before routing through it '
+                              '(about a minute).')
+        if config.get('pill') is False:
+            steps.append('The pill is switched off in config.json ("pill": false).')
+        elif pill_pid():
+            steps.append(f'The pill is running (pid {pill_pid()}).')
+        elif not os.environ.get('DISPLAY'):
+            steps.append('The pill would be skipped: DISPLAY is not set.')
+        else:
+            steps.append('Would start the pill (quota-pill).')
+        if config.get('route') is False:
+            steps.append('Would start the app without routing, on its own sign-in as usual.')
+        elif info is None:
+            steps.append('Would start the session app with its worker routed through the relay.')
+        else:
+            command = [APP, f'--ignore-certificate-errors-spki-list={relay_pin()}', *config['extra_args']]
+            steps.append(f'Would start the session app with its worker routed through the relay: '
+                         f'{" ".join(command[:2])} …')
+        return 0, '\n'.join(steps)
+    if config.get('route') is False:
+        reason = 'routing is switched off in config.json ("route": false)'
+    else:
+        reason = update_guard(config)  # a build on record as bad is not tested again here
+    pid, note = ensure_pill(config)
+    if note:  # a convenience: a skipped or failed pill never stops the app
+        steps.append(note)
+    # CODEX_WORKER_ROUTE is the stand-in's switch for tests. An app started here is
+    # judged by its command lines, and anything in its environment would reach every
+    # process started from it, the app included.
+    environment = dict(os.environ, CODEX_CLI_PATH=WRAPPER)
+    environment.pop('CODEX_WORKER_ROUTE', None)
+    if reason:
+        environment.pop('CODEX_CLI_PATH', None)  # as if the router were not there
+        command = [APP, *config['extra_args']]
+    else:
+        command = [APP, f'--ignore-certificate-errors-spki-list={relay_pin()}', *config['extra_args']]
+    try:
+        child = subprocess.Popen(command, env=environment, cwd=str(Path.home()), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as error:
+        return 1, f'The app could not be started: {error}'
+    (state_root() / '.session.pid').write_text(f'{child.pid}\n')
+    if reason:
+        return 3, '\n'.join([*steps, f'Started the app without routing, because {reason}. It works on its own '
+                          'sign-in as usual. Details and a new attempt: chatgpt-router update check'])
+    return 0, '\n'.join([*steps, f'Started the session app (pid {child.pid}). Its worker routes model requests '
+                          'through the relay.'])
+
+
+def open_profile(name, config, dry_run, added=False):
+    """Return (exit code, message) for opening one chosen profile."""
+    if dry_run:
+        return 0, f'Would open "{name}".'
+    running = is_running(name)
+    if focus(name):
+        return 0, f'Focused the existing window for "{name}".'
+    marker = profile_dir(name) / '.router.pid'
+    previous = marker.read_text() if running and marker.exists() else None
+    child = launch(name, config['extra_args'])
+    if previous is None:
+        window, died = wait_for_window(name, child)
+        if died:
+            line = f'The app for "{name}" exited at once and no window appeared.'
+            if added:
+                line += (' The profile folder and its place in "order" exist: remove it with '
+                         f'chatgpt-router remove {name}, or try again.')
+            return 1, line
+        return 0, f'Opened "{name}" (pid {child.pid}).'
+    # The app was alive without a window, for example closed to its tray. Starting it
+    # again on the same profile makes the running app show its window, and this new
+    # process hands over and exits; keep the original process as the recorded one.
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        return 0, f'Opened "{name}" (pid {child.pid}).'
+    marker.write_text(previous)
+    return 0, f'Brought back the window for "{name}".'
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    commands = parser.add_subparsers(dest='command', required=True)
+    status = commands.add_parser('status', help='rank every profile by remaining allowance')
+    status.add_argument('--json', action='store_true', help='print one JSON object per profile for the quota pill')
+    opener = commands.add_parser('open', help='open the app on the first profile with allowance')
+    opener.add_argument('--profile', help='open this profile instead of the first available one')
+    opener.add_argument('--dry-run', action='store_true', help='only report what would be opened')
+    commands.add_parser('list', help='show configured profiles and whether their window is open')
+    session = commands.add_parser('session',
+                                  help='the relay, the build check and the pill, then the app with routing')
+    session.add_argument('--dry-run', action='store_true', help='only report what would be done')
+    setter = commands.add_parser('set', help='pass an account over once it has used this share of its weekly allowance')
+    setter.add_argument('name', help='the account as named in "order"')
+    setter.add_argument('percent', type=float, help='0 to 100; 100 means never')
+    seeder = commands.add_parser('seed', help='note a quota reading nothing else has reported yet')
+    seeder.add_argument('name', help='the account as named in "order"')
+    seeder.add_argument('percent', type=float, help='0 to 100, the share of its weekly allowance used')
+    seeder.add_argument('resets_at', type=int, nargs='?', help='unix seconds when its allowance resets')
+    adder = commands.add_parser('add', help='add a profile and open its own window for signing in')
+    adder.add_argument('name', help='lowercase letters, digits, - and _; up to 32 characters')
+    remover = commands.add_parser('remove', help='take a profile out of the order and move its folder aside')
+    remover.add_argument('name', help='the profile as named in "order"')
+    pill = commands.add_parser('pill', help='the quota pill inside the app window: report, start or stop it')
+    pill.add_argument('action', nargs='?', default='status', choices=('start', 'stop', 'status'))
+    commands.add_parser('doctor',
+                        help='one line per part: relay, build, profiles, session app, pill, docker, settings')
+    update = commands.add_parser('update', help='the app build: is it verified for routing?')
+    update.add_argument('action', nargs='?', default='status', choices=('status', 'check', 'retry', 'on', 'off'))
+    update.add_argument('--candidate', action='store_true',
+                        help='check the build the feed or the package manager would install next '
+                             '(downloaded and unpacked, never installed)')
+    update.add_argument('--feed', action='store_true',
+                        help='status: also read the offered version through the app\'s signed feed')
+    update.add_argument('--retry', action='store_true',
+                        help='check: test the candidate again even though it is on record')
+    update.add_argument('--quiet', action='store_true',
+                        help='check: print exactly one UPDATE_CHECK line, for a watcher')
+    update.add_argument('--sign-in', help="test with this sign-in file instead of the first ranked profile's "
+                                         '(a path, or - for standard input)')
+    args = parser.parse_args(argv)
+    config = load_config()
+    order = list(config['order'])
+    if args.command == 'session':
+        code, message = open_session(config, args.dry_run)
+        print(message)
+        return code
+    if args.command == 'set':
+        print(set_cap(args.name, args.percent))
+        return 0
+    if args.command == 'seed':
+        code, message = seed_reading(args.name, args.percent, args.resets_at, order)
+        print(message)
+        return code
+    if args.command == 'add':
+        return add_profile(args.name, config)
+    if args.command == 'remove':
+        return remove_profile(args.name, config)
+    if args.command == 'pill':
+        return pill_command(args.action, config)
+    if args.command == 'doctor':
+        return doctor(config)
+    if args.command == 'update':
+        if args.action == 'status':
+            text, ok = update_status(feed=args.feed)
+            print(text)
+            return 0 if ok else 1
+        if args.action == 'retry':
+            return update_retry(config, args.sign_in)
+        if args.action in ('on', 'off'):
+            print(set_update_check(args.action == 'on'))
+            return 0
+        return update_check(config, args.candidate, args.sign_in, retry=args.retry, quiet=args.quiet)
+    if args.command == 'list':
+        for name in order:
+            state = 'running' if is_running(name) or windows(name) else 'not running'
+            note = '  (default profile; never opened by the router)' if name == MAIN else ''
+            print(f'{name:<9}{state}{note}')
+        return 0
+    if args.command == 'status':
+        rows = rows_from_relay(config)
+        from_relay = rows is not None
+        results = rows if from_relay else probe_all(config)
+        if args.json:
+            print(json.dumps(rows_for_pill(results, order, config)))
+            return 0
+        show(results, order, config)
+        if from_relay:
+            print("Readings from the relay's own notes; no worker was started.")
+        return 0
+    results = probe_all(config)
+    show(results, order, config)
+    if args.profile:
+        entry = results.get(args.profile)
+        if args.profile == MAIN or not entry or entry['state'] != 'ok':
+            print(f'Profile "{args.profile}" is not available to open.')
+            return 2
+        chosen = args.profile
+    else:
+        chosen = select(order, results, config['min_remaining_pct'])
+        if chosen is None:
+            print('No profile with allowance is available. Use your main app.')
+            return 2
+    code, message = open_profile(chosen, config, args.dry_run)
+    print(message)
+    return code
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

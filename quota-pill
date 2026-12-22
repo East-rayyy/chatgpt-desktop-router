@@ -1,0 +1,989 @@
+#!/usr/bin/env python3
+"""Quota pill for the ChatGPT desktop app (Codex) when several accounts stand behind one session.
+
+A small capsule inside the front window of the app. It names the account whose
+allowance is being used and how much of its weekly allowance is left. Click it
+to expand the capsule into a card: account segments, plan usage, free resets,
+the serving account, and the next app build when the relay has one on offer.
+
+With codex-relay running, the pill belongs to the window of the app the router
+started for the session and shows the account that is serving its model requests.
+Those numbers are the relay's own notes: nothing is started or asked for the pill.
+Without the relay, the pill belongs to the windows of the router's separate
+profiles and asks the router for each profile's allowance. In both cases it is
+shown only while one of those windows is the front window.
+
+Using a free reset is the one thing the pill asks for: it goes through that
+account's own worker (the ask_worker of the sibling codex-relay), which is the
+same way the app reads an allowance. Nothing about the account's sign-in is
+printed or logged.
+
+No credential, account identifier or conversation content is read here.
+
+Requires GTK 3 through PyGObject and an X11 session.
+    python3 -I /path/to/quota-pill             run beside the router
+    python3 -I /path/to/quota-pill --demo      show it with made-up numbers
+    python3 -I /path/to/quota-pill --describe  print what it would show on the front window now
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import gi
+
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gdk, GLib, Gtk
+import cairo
+
+ROUTER = str(Path(__file__).resolve().parent / 'chatgpt-router')
+RELAY = str(Path(__file__).resolve().parent / 'codex-relay')
+ROOT = Path(os.environ.get('CHATGPT_ROUTER_HOME') or Path.home() / '.local/share/chatgpt-router')
+PLACE = ROOT / 'pill.json'  # where the pill was last put inside the window
+DEFAULT_RIGHT, DEFAULT_TOP = 110, 40  # inside the header, left of the window's own top-right controls
+REFRESH_SECONDS = 240  # without the relay: every refresh starts a worker per profile
+RELAY_REFRESH_SECONDS = 5  # with the relay: its notes are read, nothing is started
+MAIN = 'main'
+INK = (0.12, 0.12, 0.11)
+SOFT = (0.36, 0.35, 0.32)
+FAINT = (0.55, 0.54, 0.50)
+TRACK = (0.90, 0.89, 0.87)
+AMBER = (0.80, 0.58, 0.20)
+
+ACCENT = '#000000'
+DANGER = '#d5322f'
+
+
+def rgb(color):
+    return tuple(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+ACCENT_RGB, DANGER_RGB = rgb(ACCENT), rgb(DANGER)
+ACCENT_HOVER = '#%02x%02x%02x' % tuple(round(51 + 204 * channel) for channel in ACCENT_RGB)
+# What the service's answer to a reset-credit consume becomes on the card.
+OUTCOME_TEXT = {
+    'reset': 'Free reset used. The allowance is read again in a few minutes.',
+    'nothingToReset': 'Nothing to reset right now.',
+    'noCredit': 'No free reset available.',
+    'alreadyRedeemed': 'That reset was already used.',
+}
+# Any other answer (the worker would not start, did not answer, or said something
+# unexpected) leaves the allowance untouched, so the card says so and nothing more.
+COULD_NOT_START = 'The reset could not be started. Try again, or use the app\'s own Settings.'
+# Two clicks on the reset button this close together are one gesture: the second
+# half of a double-click never confirms a reset on its own.
+DOUBLE_CLICK_SECONDS = 0.4
+
+
+def config_view():
+    try:
+        config = json.loads((ROOT / 'config.json').read_text())
+        return config if isinstance(config, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def demo_rows():
+    reset = int(time.time()) + 3 * 3600
+    return [
+        {'name': 'one', 'state': 'ok', 'used_pct': 40, 'resets_at': reset, 'reset_credits': 1},
+        {'name': 'two', 'state': 'ok', 'used_pct': 92, 'resets_at': reset + 2 * 86400},
+    ]
+
+
+def scale_of(cfg):
+    """The pill's size: the "pill_scale" setting (1.0 is the size it was drawn at, 1.5 half again as large)."""
+    try:
+        return min(4.0, max(0.5, float((cfg or {}).get('pill_scale') or 1.0)))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def css(scale):
+    """The pill's styling at a given size."""
+    px = lambda value: '%dpx' % int(round(value * scale))
+    button = ('font-family: Inter; font-size: %s; font-weight: 600; background-image: none; border-radius: %s; border: none; min-height: 0; outline-width: 0;'
+              % (px(11), px(12)))
+    return ('''
+window { background: transparent; }
+separator { background-color: #e9e7e1; min-height: %(line)s; }
+.name { font-family: Inter; font-size: %(name)s; font-weight: 700; color: #1f1e1d; }
+.left { font-family: Inter; font-size: %(name)s; font-weight: 500; color: #3f3d38; }
+.chev { font-family: Inter; font-size: %(small)s; color: #8a877e; }
+.heading { font-family: Inter; font-size: %(small)s; font-weight: 700; color: #8a877e; letter-spacing: 0.04em; }
+.rowlabel { font-family: Inter; font-size: %(name)s; color: #3f3d38; min-width: %(label_width)s; }
+.num { font-family: Inter; font-size: %(name)s; font-weight: 600; color: #1f1e1d; min-width: %(num_width)s; }
+.when { font-family: Inter; font-size: %(mid)s; color: #8a877e; }
+.note { font-family: Inter; font-size: %(mid)s; color: #8a877e; }
+.alert { font-family: Inter; font-size: %(mid)s; color: %(danger)s; }
+.ask { font-family: Inter; font-size: %(mid)s; color: #1f1e1d; }
+button.reset { %(button)s color: #ffffff; background-color: %(accent)s; padding: %(pad_y)s %(pad_x)s; min-width: %(button_width)s; }
+button.reset:hover { background-color: %(hover)s; }
+button.quiet { %(button)s color: #3f3d38; background-color: #f0eee8; padding: %(pad_y)s %(pad_x)s; min-width: %(button_width)s; }
+button.quiet:hover { background-color: #e5e3dd; }
+button.seg { %(button)s color: #5c5a55; background-color: #f0eee8; padding: %(pad_y)s %(pad_seg)s; }
+button.seg:checked { background-color: #1f1e1d; color: #ffffff; }
+''' % {'name': px(12), 'mid': px(11), 'small': px(10), 'label_width': px(52), 'num_width': px(78), 'button': button,
+      'pad_y': px(3), 'pad_x': px(10), 'pad_seg': px(11), 'line': px(1), 'button_width': px(104),
+      'accent': ACCENT, 'hover': ACCENT_HOVER, 'danger': DANGER}).encode()
+
+
+def _load_ask_worker():
+    """ask_worker from the sibling codex-relay, loaded by path (the file has no extension).
+
+    Kept in a module-level name so a check can put a stand-in under it.
+    """
+    loader = importlib.machinery.SourceFileLoader('codex_relay_for_pill', RELAY)
+    spec = importlib.util.spec_from_loader('codex_relay_for_pill', loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.ask_worker
+
+
+try:
+    ask_worker = _load_ask_worker()
+except Exception:  # a pill without the relay beside it still shows everything else
+    ask_worker = None
+
+
+def _load_restore():
+    """restore_worker_name from the sibling chatgpt-router, loaded by path."""
+    loader = importlib.machinery.SourceFileLoader('chatgpt_router_for_pill', ROUTER)
+    spec = importlib.util.spec_from_loader('chatgpt_router_for_pill', loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.restore_worker_name
+
+
+try:
+    restore_worker_name = _load_restore()
+except Exception:  # a pill without the launcher beside it still shows everything else
+    restore_worker_name = None
+
+
+def codex_home_for(name):
+    """The Codex home of one account, as the relay itself would find it. None when
+    the config names no usable home for the session's own account: a session_home
+    that is not text is such a note, and no reset is asked on a guessed home."""
+    if name != MAIN:
+        return str(ROOT / 'profiles' / name / 'codex')
+    home = '~/.codex'
+    try:
+        noted = json.loads((ROOT / 'config.json').read_text()).get('session_home')
+        if noted is not None and not isinstance(noted, str):
+            return None
+        home = noted or home
+    except (OSError, ValueError, AttributeError):
+        pass
+    return str(Path(home).expanduser())
+
+
+def remembered():
+    """Where the pill was last put inside a window: (pixels from the window's right edge, from its top)."""
+    try:
+        place = json.loads(PLACE.read_text())
+        right, top = int(place['right']), int(place['top'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return DEFAULT_RIGHT, DEFAULT_TOP
+    return (right if right >= 0 else DEFAULT_RIGHT), (top if top >= 0 else DEFAULT_TOP)
+
+
+def remember(right, top):
+    try:
+        ROOT.mkdir(parents=True, exist_ok=True)
+        temporary = PLACE.with_suffix('.tmp')
+        temporary.write_text(json.dumps({'right': int(right), 'top': int(top)}))
+        temporary.replace(PLACE)
+    except OSError:
+        pass  # a place that cannot be written down is kept for this run only
+
+
+def number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def cap_of(entry):
+    cap = entry.get('cap')
+    return cap if number(cap) and 0 <= cap <= 100 else 100
+
+
+def allowance(entry):
+    """Use window details when present; relay notes today hold only the binding reading."""
+    windows = entry.get('windows')
+    named = {}
+    if isinstance(windows, list):
+        for window in windows:
+            if isinstance(window, dict) and window.get('minutes') in (300, 10080):
+                named[window['minutes']] = window
+    if not named:
+        named[10080] = entry
+    return [(label, window.get('used_pct') if number(window.get('used_pct')) and entry.get('state') == 'ok' else None,
+             window.get('resets_at')) for minutes, label in ((10080, 'Weekly limit'), (300, '5-hour limit'))
+            if (window := named.get(minutes)) is not None]
+
+
+def binding_used(entry):
+    return max((used for _, used, _ in allowance(entry) if used is not None), default=None)
+
+
+def account_name(name):
+    return name.capitalize() if name.islower() else name
+
+
+def head_text(entry):
+    used = binding_used(entry)
+    left = max(0, cap_of(entry) - used) if used is not None else None
+    if entry.get('limit_reached') or entry.get('unchosen') or left == 0:
+        return 'all used', 'alert'
+    if left is None:
+        return 'not seen yet', 'when'
+    return f'{left:.0f}% left', 'left'
+
+
+def caption(entry):
+    # Keep the existing --describe caption contract; the on-screen head uses head_text.
+    if entry['state'] != 'ok' or not number(entry.get('used_pct')):
+        return f"{entry['name']}  ({entry['state']})"
+    if entry.get('limit_reached'):
+        return f"{entry['name']}  limit reached"
+    return f"{entry['name']}  {max(0, 100 - entry['used_pct']):.0f}%"
+
+
+def when(resets_at, now):
+    if not number(resets_at) or not resets_at:
+        return ''
+    local = time.localtime(resets_at)
+    if time.strftime('%Y %m %d', local) == time.strftime('%Y %m %d', time.localtime(now)):
+        text = time.strftime('%H:%M', local)
+    elif resets_at - now < 7 * 86400:
+        text = time.strftime('%a %H:%M', local)
+    else:
+        text = time.strftime('%d %b %H:%M', local)
+    minutes = int((resets_at - now) // 60)
+    if minutes < 60:
+        return '%s (in %dm)' % (text, minutes)
+    if minutes < 24 * 60:
+        return '%s (in %dh)' % (text, minutes // 60)
+    return '%s (in %dd)' % (text, minutes // 1440)
+
+
+def build_line(app_update):
+    """The 'next app build' line, or None while no other build is on offer."""
+    if not isinstance(app_update, dict) or not app_update.get('offered'):
+        return None
+    offered, ok = app_update['offered'], app_update.get('ok')
+    if ok is True:
+        return f'next app build {offered}: ok for routing'
+    if ok is False:
+        why = str(app_update.get('why') or '').strip()
+        return f'next app build {offered}: not ok for routing' + (f' ({why})' if why else '')
+    return f'next app build {offered}: being tested'
+
+
+def reset_hint(label, resets_at, cap, now):
+    text = when(resets_at, now)
+    if text:
+        text = f'Resets {text}'
+    else:
+        text = 'Not running yet' if label == '5-hour limit' else 'No reset time yet'
+    if cap < 100:
+        text += f' · the router moves on at {cap:g}% used'
+    return text
+
+
+def used_text(used):
+    return 'not seen yet' if used is None else f'{used:.0f}% used'
+
+
+def reset_count(entry, index):
+    # Codex reports an account-wide count, not separate grants per window.
+    # Show and offer it once so the second row cannot imply another grant.
+    count = entry.get('reset_credits')
+    return count if index == 0 and type(count) is int and count > 0 else 0
+
+
+def route_note(last):
+    return f'Codex → {account_name(last or MAIN)}'
+
+
+def notes(relayed, last, app_update):
+    return [text for text in (route_note(last) if relayed else None, build_line(app_update)) if text]
+
+
+def card_lines(entry, relayed, last, app_update, now):
+    """The selected account's usage, resets and notes as printed by --describe."""
+    limits = allowance(entry)
+    lines = ['CODEX ACCOUNTS', account_name(entry['name']), 'PLAN USAGE']
+    for label, used, resets_at in limits:
+        lines.extend((f'{label}   {used_text(used)}', reset_hint(label, resets_at, cap_of(entry), now)))
+    lines.append('FREE RESETS')
+    for i, (label, _, _) in enumerate(limits):
+        count = reset_count(entry, i)
+        status = 'Reset for free' if count else 'No free reset available'
+        lines.append(f'{label} · {count} left   {status}')
+    return lines + notes(relayed, last, app_update)
+
+
+def relay_view():
+    """(profiles, account that served the last model request, app-build note) as the
+    relay knows them. None when the relay is not running. The process named in
+    relay.json has to be a relay for the file to count: one that stopped leaves
+    the file behind.
+    """
+    try:
+        info = json.loads((ROOT / 'relay.json').read_text())
+        parts = Path(f'/proc/{int(info["pid"])}/cmdline').read_bytes().split(b'\0')
+        if b'run' not in parts or not any(part.endswith(b'codex-relay') for part in parts):
+            return None
+        config = json.loads((ROOT / 'config.json').read_text())
+        state = json.loads((ROOT / 'relay-state.json').read_text())
+        accounts, names = state.get('accounts') or {}, config.get('order') or []
+        caps = config.get('caps')
+        caps = caps if isinstance(caps, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    rows = []
+    for name in names:
+        if not isinstance(name, str):
+            continue
+        account = accounts.get(name) or {}
+        ok = isinstance(account.get('used_pct'), (int, float)) and bool(account.get('updated_at'))
+        rows.append({'name': name, 'state': 'ok' if ok else 'no reading', 'plan': account.get('plan'),
+                     'used_pct': account.get('used_pct') if ok else None,
+                     'resets_at': account.get('resets_at') if ok else None,
+                     'limit_reached': bool(account.get('limit_reached')), 'session': name == MAIN,
+                     'windows': account.get('windows'), 'cap': caps.get(name, config.get('cap_pct', 100)),
+                     'reset_credits': account.get('reset_credits') if type(account.get('reset_credits')) is int else 0,
+                     'window_class': None if name == MAIN else f'chatgpt ({ROOT / "profiles" / name / "chromium"}).Chatgpt'})
+    return rows, (state.get('last') or {}).get('account'), state.get('app_update') or None
+
+
+def router_row(row):
+    """One row of `chatgpt-router status --json` as the card reads it: the free-reset
+    count arrives as `reset_credits`, with `reset_count` as the older name for it."""
+    credits = row.get('reset_credits')
+    if type(credits) is not int:
+        credits = row.get('reset_count')
+    return dict(row, session=False, reset_credits=credits if type(credits) is int and credits >= 0 else 0)
+
+
+def fetch():
+    """The router's view: {'profiles', 'last', 'relayed', 'app_update'}. Raises on any failure.
+
+    `last` is the account that served the last model request, and `relayed` says
+    whether the relay runs: only then does the session's own window carry the pill.
+    """
+    relayed = relay_view()
+    if relayed is not None:
+        profiles, last, app_update = relayed
+        return {'profiles': profiles, 'last': last, 'relayed': True, 'app_update': app_update}
+    completed = subprocess.run([sys.executable, '-I', ROUTER, 'status', '--json'], capture_output=True,
+                               text=True, timeout=90, check=True)
+    rows = json.loads(completed.stdout)
+    if not isinstance(rows, list):
+        raise ValueError('unexpected router answer')
+    return {'profiles': [router_row(row) for row in rows], 'last': None, 'relayed': False, 'app_update': None}
+
+
+def choose(rows, last):
+    """The account to name on the session's window.
+
+    The one that served the last model request, while it still has allowance; then
+    the first account in the router's order that has some; then the session itself.
+    """
+    usable = [row for row in rows if row['state'] == 'ok' and not row.get('limit_reached')
+              and (used := binding_used(row)) is not None and used < cap_of(row)]
+    order = ([row for row in usable if row['name'] == last] + [row for row in usable if not row.get('session')]
+             + usable)
+    fallback = next((row for row in rows if row['name'] == (last or MAIN)),
+                    {'name': last or MAIN, 'state': 'no reading'})
+    return order[0] if order else dict(fallback, unchosen=True)
+
+
+def geometry(window):
+    """(x, y, width, height) of the given window, or None."""
+    command = subprocess.run(['xdotool', 'getwindowgeometry', '--shell', str(window)], capture_output=True,
+                             text=True, timeout=5)
+    values = dict(line.split('=', 1) for line in command.stdout.splitlines() if '=' in line)
+    try:
+        return tuple(int(values[key]) for key in ('X', 'Y', 'WIDTH', 'HEIGHT'))
+    except (KeyError, ValueError):
+        return None
+
+
+def active_window_id():
+    command = subprocess.run(['xdotool', 'getactivewindow'], capture_output=True, text=True, timeout=5)
+    try:
+        return int(command.stdout.strip())
+    except ValueError:
+        return None
+
+
+def windows(listing, keep):
+    """X window ids of the listed windows that `keep` accepts. Each line of the
+    listing is: window id, desktop, pid, WM class, client machine, title. The class
+    itself contains a space ("chatgpt (/path/to/data).Chatgpt"), so the columns
+    cannot be split on whitespace."""
+    ids = []
+    for line in listing.splitlines():
+        columns = line.split(None, 4)
+        if len(columns) == 5 and keep(columns, line):
+            ids.append(int(columns[0], 16))
+    return ids
+
+
+def window_ids_for(listing, entry):
+    """X window ids of this profile's app windows."""
+    target = entry.get('window_class')
+    if not target:
+        return []
+    return windows(listing, lambda columns, line: columns[3] == target.split(' ')[0] and line.find(target) > 0)
+
+
+def session_pid():
+    """The PID of a still-running app started by the launcher."""
+    try:
+        pid = int((ROOT / '.session.pid').read_text().strip())
+        Path(f'/proc/{pid}').stat()
+    except (OSError, ValueError):
+        return None
+    return pid
+
+
+def session_ids(listing):
+    pid = session_pid()
+    return windows(listing, lambda columns, line: columns[2].isdigit() and int(columns[2]) == pid)
+
+
+def shown_for(view, active, listing):
+    """The profile to show for the focused window, or None when it is not one of the router's.
+
+    A profile's window shows that profile. The window of the app started for the
+    session shows the account serving its requests, but only while the relay runs:
+    without it that app works on its own sign-in, as any app the router did not start.
+    """
+    if active is None:
+        return None
+    for row in view['profiles']:
+        if active in window_ids_for(listing, row):
+            return row
+    if view['relayed'] and active in session_ids(listing):
+        return choose(view['profiles'], view['last'])
+    return None
+
+
+class Ring(Gtk.DrawingArea):
+    """Desktop's little usage ring: a light track with an accent arc for what is used."""
+
+    def __init__(self, size=16):
+        super().__init__()
+        self.scale = size / 16.0
+        self.set_size_request(size, size)
+        self.set_valign(Gtk.Align.CENTER)
+        self.used = None
+        self.connect('draw', self.on_draw)
+
+    def on_draw(self, area, cr):
+        side = area.get_allocated_width()
+        radius = side / 2.0 - 1.5 * self.scale
+        cr.set_line_width(2.4 * self.scale)
+        cr.set_source_rgb(*TRACK)
+        cr.arc(side / 2.0, side / 2.0, radius, 0, 2 * math.pi)
+        cr.stroke()
+        if self.used is not None:
+            cr.set_source_rgb(*ACCENT_RGB)
+            cr.arc(side / 2.0, side / 2.0, radius, -math.pi / 2, -math.pi / 2 + 2 * math.pi * min(1.0, max(0.0, self.used)))
+            cr.stroke()
+        return False
+
+
+class Bar(Gtk.DrawingArea):
+    """Desktop's usage bar: a light track filled from the left with what is used, coloured by how close the limit
+    is (ink, amber from the warning threshold, red from the critical one)."""
+
+    def __init__(self, width=240, height=6):
+        super().__init__()
+        self.set_size_request(width, height)
+        self.set_hexpand(True)
+        self.set_valign(Gtk.Align.CENTER)
+        self.used = None
+        self.warning = 0.75
+        self.critical = 0.90
+        self.connect('draw', self.on_draw)
+
+    def on_draw(self, area, cr):
+        width, height = area.get_allocated_width(), area.get_allocated_height()
+        r = height / 2.0
+        cr.set_source_rgb(*TRACK)
+        self._round(cr, width, height, r)
+        cr.fill()
+        if self.used is not None:
+            used = min(1.0, max(0.0, self.used))
+            cr.set_source_rgb(*(DANGER_RGB if used >= self.critical else AMBER if used >= self.warning else INK))
+            self._round(cr, max(height, width * used), height, r)
+            cr.fill()
+        return False
+
+    @staticmethod
+    def _round(cr, width, height, r):
+        cr.new_sub_path()
+        cr.arc(width - r, r, r, -math.pi / 2, 0)
+        cr.arc(width - r, height - r, r, 0, math.pi / 2)
+        cr.arc(r, height - r, r, math.pi / 2, math.pi)
+        cr.arc(r, r, r, math.pi, 1.5 * math.pi)
+        cr.close_path()
+
+
+def rounded(cr, x, y, width, height, top, bottom):
+    cr.new_sub_path()
+    cr.arc(x + width - top, y + top, top, -math.pi / 2, 0)
+    cr.arc(x + width - bottom, y + height - bottom, bottom, 0, math.pi / 2)
+    cr.arc(x + bottom, y + height - bottom, bottom, math.pi / 2, math.pi)
+    cr.arc(x + top, y + top, top, math.pi, 1.5 * math.pi)
+    cr.close_path()
+
+
+class Pill(Gtk.Window):
+    def __init__(self, demo=False):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.demo = demo
+        self.rows = demo_rows() if demo else []
+        self.last, self.relayed, self.app_update = ('one' if demo else None), demo, None
+        self.error = None
+        self.scale = scale_of(config_view())
+        self.px = lambda value: int(round(value * self.scale))
+        self.right, self.top = (12, 12) if demo else remembered()
+        self.press, self.moved, self.frame = None, False, None
+        self.entry = None
+        self.card, self.card_name = None, None
+        self.pending_reset, self.working = None, False
+        self.reset_notice, self.reset_button, self.confirm_button = None, None, None
+        self.card_signature = None
+        self.reset_keys = {}
+        self.reset_asked_at = 0.0
+
+        self.set_keep_above(True)
+        self.set_accept_focus(False)
+        self.set_skip_pager_hint(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_app_paintable(True)
+        screen = self.get_screen()
+        self.set_visual(screen.get_rgba_visual() or screen.get_system_visual())
+        style = Gtk.CssProvider()
+        style.load_from_data(css(self.scale))
+        Gtk.StyleContext.add_provider_for_screen(screen, style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.connect('draw', self.on_draw)
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(self.box)
+        self.event = Gtk.EventBox()
+        self.event.set_visible_window(False)
+        self.event.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                              | Gdk.EventMask.POINTER_MOTION_MASK)
+        self.event.connect('button-press-event', self.pressed)
+        self.event.connect('motion-notify-event', self.dragged)
+        self.event.connect('button-release-event', self.released)
+        self.box.pack_start(self.event, False, False, 0)
+        self.head = Gtk.Box(spacing=self.px(7))
+        self.head.set_margin_start(self.px(11))
+        self.head.set_margin_end(self.px(12))
+        self.event.add(self.head)
+        self.ring = Ring(self.px(16))
+        self.title = self.label('', 'name')
+        self.left = self.label('', 'left')
+        self.chevron = self.label('', 'chev')
+        for widget in (self.ring, self.title, self.left):
+            self.head.pack_start(widget, False, False, 0)
+        self.head.pack_end(self.chevron, False, False, 0)
+
+    def on_draw(self, window, cr):
+        width, height = window.get_allocated_width(), window.get_allocated_height()
+        px = self.px
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        if self.card is not None:
+            cr.set_source_rgba(0, 0, 0, 0.10)
+            rounded(cr, px(1), px(4), width - px(2), height - px(4), px(16), px(14))
+            cr.fill()
+            cr.set_source_rgba(1, 1, 1, 1)
+            rounded(cr, 0, 0, width - px(1), height - px(6), px(16), px(14))
+            cr.fill()
+        else:
+            cr.set_source_rgba(0, 0, 0, 0.12)
+            rounded(cr, px(1), px(3), width - px(2), height - px(3), (height - px(4)) / 2.0, (height - px(4)) / 2.0)
+            cr.fill()
+            cr.set_source_rgba(1, 1, 1, 1)
+            rounded(cr, 0, 0, width - px(1), height - px(4), (height - px(4)) / 2.0, (height - px(4)) / 2.0)
+            cr.fill()
+        return False
+
+    @staticmethod
+    def label(text, style, align=None):
+        label = Gtk.Label(label=text)
+        label.get_style_context().add_class(style)
+        if align is not None:
+            label.set_halign(align)
+        return label
+
+    def update_head(self):
+        if self.entry is None:
+            return
+        expanded = self.card is not None
+        self.head.set_margin_top(self.px(9 if expanded else 8))
+        self.head.set_margin_bottom(self.px(7 if expanded else 8))
+        self.title.set_text(account_name(self.entry['name']))
+        self.ring.used = binding_used(self.entry)
+        if self.ring.used is not None:
+            self.ring.used /= 100
+        self.ring.queue_draw()
+        text, style = head_text(self.entry)
+        self.left.set_text(text)
+        context = self.left.get_style_context()
+        for name in ('alert', 'left', 'when'):
+            (context.add_class if name == style else context.remove_class)(name)
+        self.chevron.set_text('▴' if expanded else '▾')
+        self.queue_draw()
+
+    def tick(self):
+        if self.demo:
+            entry = self.rows[0]
+            screen = self.get_screen()
+            monitor = screen.get_display().get_primary_monitor() or screen.get_display().get_monitor(0)
+            area = monitor.get_geometry()
+            frame = (area.x, area.y, area.width, area.height)
+        else:
+            try:
+                active = active_window_id()
+                listing = subprocess.run(['wmctrl', '-lpx'], capture_output=True, text=True, timeout=5).stdout
+                entry = shown_for({'profiles': self.rows, 'last': self.last, 'relayed': self.relayed}, active, listing)
+                frame = geometry(active) if entry is not None else None
+            except (OSError, subprocess.SubprocessError):
+                entry, frame = None, None
+        self.frame = frame
+        if frame is None:
+            self.hide()  # Preserve the selected card and confirmation across focus changes.
+            self.press = None
+            return True
+        if entry != self.entry:
+            self.entry = entry
+            self.update_head()
+        if self.card is not None:
+            new = self.card_view()
+            if new[-1] != self.card_signature:
+                self.build_card(new)
+        if not self.get_visible():
+            self.show_all()
+        self.place()
+        return True
+
+    def placement(self):
+        _, natural = self.get_preferred_size()
+        x, y, width, height = self.frame
+        right = min(max(0, self.right), max(0, width - natural.width))
+        top = min(max(0, self.top), max(0, height - natural.height))
+        return int(x + max(0, width - natural.width - right)), int(y + top), right, top
+
+    def place(self):
+        if self.frame is not None and self.get_visible():
+            x, y, _, _ = self.placement()
+            self.move(x, y)
+            self.get_window().raise_()
+        return False
+
+    def pressed(self, _widget, event):
+        if event.button != 1 or self.frame is None:
+            return False
+        _, _, right, top = self.placement()
+        self.press, self.moved = (event.x_root, event.y_root, right, top), False
+        return True
+
+    def dragged(self, _widget, event):
+        if self.press is None or self.frame is None:
+            return False
+        x, y, right, top = self.press
+        dx, dy = event.x_root - x, event.y_root - y
+        if not self.moved and abs(dx) + abs(dy) < self.px(4):
+            return False
+        self.moved = True
+        self.right, self.top = right - dx, top + dy
+        self.place()
+        return True
+
+    def released(self, _widget, event):
+        if self.press is None or event.button != 1:
+            return False
+        self.press = None
+        if self.moved and self.frame is not None:
+            _, _, self.right, self.top = self.placement()
+            if not self.demo:
+                remember(self.right, self.top)
+        elif not self.moved:
+            self.toggle()
+        return True
+
+    def toggle(self):
+        if self.card is not None:
+            self.box.remove(self.card)
+            self.card, self.reset_button, self.confirm_button = None, None, None
+            self.pending_reset = None
+        elif self.entry is not None:
+            self.card_name = self.entry['name']
+            self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=self.px(8))
+            self.card.set_margin_start(self.px(12))
+            self.card.set_margin_end(self.px(12))
+            self.card.set_margin_bottom(self.px(13))
+            self.box.pack_start(self.card, False, False, 0)
+            self.build_card()
+        self.update_head()
+        self.place()
+
+    def card_view(self):
+        rows = self.rows
+        selected = next((row for row in rows if row['name'] == self.card_name), None)
+        entry = selected or self.entry
+        if rows and not any(row['name'] == entry['name'] for row in rows):
+            entry = rows[0]
+        now = time.time()
+        limits = allowance(entry)
+        signature = (entry, tuple(row['name'] for row in rows), self.error,
+                     tuple(reset_hint(label, reset, cap_of(entry), now) for label, _, reset in limits),
+                     tuple(notes(self.relayed, self.last, self.app_update)))
+        return entry, now, limits, signature
+
+    def segmented(self):
+        box = Gtk.Box(spacing=self.px(3))
+        group = None
+        for row in self.rows:
+            name = row['name']
+            button = Gtk.RadioButton.new_with_label_from_widget(group, account_name(name))
+            group = group or button
+            button.set_mode(False)
+            button.get_style_context().add_class('seg')
+            button.set_active(name == self.card_name)
+            button.set_sensitive(not self.working)
+            button.connect('toggled', self.select_account, name)
+            box.pack_start(button, False, False, 0)
+        return box
+
+    def select_account(self, button, name):
+        if button.get_active() and name != self.card_name and not self.working:
+            self.card_name = name
+            self.pending_reset = None
+            self.build_card()
+            self.place()
+
+    def limit_block(self, label, used, hint):
+        block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=self.px(3))
+        line = Gtk.Box(spacing=self.px(8))
+        line.pack_start(self.label(label, 'rowlabel', Gtk.Align.START), True, True, 0)
+        line.pack_end(self.label(used_text(used), 'num', Gtk.Align.END), False, False, 0)
+        block.pack_start(line, False, False, 0)
+        bar = Bar(self.px(240), self.px(6))
+        bar.used = None if used is None else used / 100
+        block.pack_start(bar, False, False, 0)
+        block.pack_start(self.label(hint, 'when', Gtk.Align.START), False, False, 0)
+        return block
+
+    def button(self, text, style, callback):
+        widget = Gtk.Button(label=text)
+        widget.get_style_context().add_class(style)
+        widget.connect('clicked', callback)
+        return widget
+
+    def reset_rows(self, entry, limits):
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=self.px(7))
+        self.reset_button, self.confirm_button = None, None
+        if not reset_count(entry, 0):
+            self.pending_reset = None
+        for i, (label, _, _) in enumerate(limits):
+            count = reset_count(entry, i)
+            line = Gtk.Box(spacing=self.px(8))
+            text = self.label(f'{label} · {count} left', 'rowlabel' if count else 'when')
+            text.set_xalign(0)
+            line.pack_start(text, True, True, 0)
+            rows.pack_start(line, False, False, 0)
+            if not count:
+                line.pack_end(self.label('No free reset available', 'when'), False, False, 0)
+            elif self.pending_reset:
+                confirm = Gtk.Box(spacing=self.px(6))
+                confirm.pack_start(self.label('Use 1 reset?', 'ask'), False, False, 0)
+                self.confirm_button = self.button('Reset for free', 'reset', self.reset_clicked)
+                confirm.pack_start(self.confirm_button, False, False, 0)
+                confirm.pack_start(self.button('Cancel', 'quiet', self.reset_cancel), False, False, 0)
+                rows.pack_start(confirm, False, False, 0)
+            else:
+                self.reset_button = self.button('Working…' if self.working else 'Reset for free', 'reset',
+                                                self.reset_clicked)
+                self.reset_button.set_sensitive(not self.working)
+                line.pack_end(self.reset_button, False, False, 0)
+        if self.reset_notice and self.reset_notice[0] == entry['name']:
+            note = self.label(self.reset_notice[1], 'note', Gtk.Align.END)
+            rows.pack_start(note, False, False, 0)
+        return rows
+
+    def build_card(self, view=None):
+        entry, now, limits, self.card_signature = view or self.card_view()
+        if self.pending_reset != entry['name']:
+            self.pending_reset = None
+        self.card_name = entry['name']
+        for child in self.card.get_children():
+            self.card.remove(child)
+        header = Gtk.Box(spacing=self.px(6))
+        header.pack_start(self.label('CODEX ACCOUNTS', 'heading'), False, False, 0)
+        header.pack_end(self.segmented(), False, False, 0)
+        self.card.pack_start(header, False, False, 0)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=self.px(7))
+        body.pack_start(self.label('PLAN USAGE', 'heading', Gtk.Align.START), False, False, 0)
+        for label, used, reset in limits:
+            block = self.limit_block(label, used, reset_hint(label, reset, cap_of(entry), now))
+            body.pack_start(block, False, False, 0)
+        separator = Gtk.Separator.new(Gtk.Orientation.HORIZONTAL)
+        separator.set_margin_top(self.px(3))
+        separator.set_margin_bottom(self.px(3))
+        body.pack_start(separator, False, False, 0)
+        body.pack_start(self.label('FREE RESETS', 'heading', Gtk.Align.START), False, False, 0)
+        body.pack_start(self.reset_rows(entry, limits), False, False, 0)
+        if self.error:
+            body.pack_start(self.label(f'quota not refreshed: {self.error}', 'note', Gtk.Align.END), False, False, 0)
+        for text in notes(self.relayed, self.last, self.app_update):
+            body.pack_start(self.label(text, 'note', Gtk.Align.END), False, False, 0)
+        self.card.pack_start(body, False, False, 0)
+        self.card.show_all()
+
+    def reset_cancel(self, _button):
+        self.pending_reset = None
+        self.build_card()
+        self.place()
+
+    def reset_clicked(self, button):
+        """Confirm only the account named on the first click, with a current offer."""
+        if self.working or self.card is None:
+            return
+        asking = button is self.reset_button and self.pending_reset is None
+        confirming = button is self.confirm_button and self.pending_reset == self.card_name
+        if not (asking or confirming):
+            return
+        if confirming and time.monotonic() - self.reset_asked_at < DOUBLE_CLICK_SECONDS:
+            return  # the second half of a double-click confirms nothing
+        name = self.card_name
+        current = next((row for row in self.rows if row['name'] == name), None)
+        if current is None or not reset_count(current, 0):
+            self.pending_reset = None
+            self.build_card()
+            self.place()
+            return
+        if asking:
+            self.pending_reset, self.reset_asked_at = name, time.monotonic()
+            self.build_card()
+            self.place()
+            return
+        self.working, self.pending_reset = True, None
+        self.reset_notice = None
+        self.build_card()
+        self.place()
+        if self.demo:
+            GLib.idle_add(self.reset_done, name, None, 'Demo only. No reset was sent.')
+            return
+        # One idempotency key per account, kept from the first confirm until an
+        # outcome says what happened: a retry in between is the same reset, not
+        # a second one that could spend another free reset.
+        key = self.reset_keys.setdefault(name, str(uuid.uuid4()))
+
+        def work():
+            reply, outcome = None, None
+            home = codex_home_for(name)
+            if ask_worker is not None and home is not None:
+                try:
+                    reply = ask_worker(home, 'account/rateLimitResetCredit/consume',
+                                       {'creditId': None, 'idempotencyKey': key})
+                except Exception:  # the reset did not happen; the card only says so
+                    reply = None
+            if isinstance(reply, dict) and isinstance(reply.get('result'), dict):
+                outcome = reply['result'].get('outcome')
+            if not isinstance(outcome, str):
+                outcome = None
+            GLib.idle_add(self.reset_done, name, outcome, OUTCOME_TEXT.get(outcome) or COULD_NOT_START)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def reset_done(self, name, outcome, text):
+        """Note one reset's outcome and show it while a card is open.
+
+        The outcome is noted first, whatever is open: a card closed while the
+        reset was under way shows the line when it is opened again. An outcome
+        that says what happened ends this attempt's claim on its idempotency key."""
+        self.working = False
+        self.reset_notice = (name, text)
+        if outcome in OUTCOME_TEXT:
+            self.reset_keys.pop(name, None)
+        if self.card is None:  # the card was closed while the reset was under way
+            return False
+        self.build_card()
+        return self.place()
+
+    def refresh_forever(self):
+        while True:
+            try:
+                view = fetch()
+                self.rows, self.last, self.relayed = view['profiles'], view['last'], view['relayed']
+                self.app_update = view.get('app_update')
+                self.error = None
+                home = codex_home_for(MAIN) if self.relayed and restore_worker_name is not None else None
+                if home is not None:
+                    try:  # the app writes the stand-in's name into its own config at each start
+                        restore_worker_name(path=str(Path(home) / 'config.toml'))
+                    except Exception:  # never a reason to disturb anything on the screen
+                        pass
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+                self.error = str(error)[:80]
+            time.sleep(RELAY_REFRESH_SECONDS if self.relayed else REFRESH_SECONDS)
+
+    def start(self):
+        if not self.demo:
+            if not Path(ROUTER).exists():
+                raise SystemExit(f'chatgpt-router not found at {ROUTER}')
+            threading.Thread(target=self.refresh_forever, daemon=True).start()
+        GLib.timeout_add(250, self.tick)
+        self.connect('destroy', Gtk.main_quit)
+        Gtk.main()
+
+
+def describe():
+    """What the pill would show on the front window right now, printed as JSON.
+
+    `card` is what the card would show there, as its lines.
+    """
+    view = fetch()
+    entry = shown_for(view, active_window_id(),
+                      subprocess.run(['wmctrl', '-lpx'], capture_output=True, text=True, timeout=5).stdout)
+    card = None
+    if entry is not None:
+        card = card_lines(entry, view['relayed'], view['last'], view.get('app_update'), time.time())
+    print(json.dumps({'shown': entry and caption(entry), 'relayed': view['relayed'], 'card': card, 'accounts': [
+        {key: row.get(key) for key in ('name', 'state', 'used_pct', 'limit_reached')} for row in view['profiles']]}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('--demo', action='store_true', help='show the pill with made-up numbers')
+    parser.add_argument('--describe', action='store_true', help='print what it would show on the front window now')
+    args = parser.parse_args()
+    if args.describe:
+        describe()
+    else:
+        Pill(demo=args.demo).start()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

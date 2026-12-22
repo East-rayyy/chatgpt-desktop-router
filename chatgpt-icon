@@ -1,0 +1,22 @@
+#!/bin/sh
+# What the Codex app's icon runs. The user-level copy of the app's launcher entry
+# (~/.local/share/applications/chatgpt.desktop) names this in its Exec line.
+#
+# App not open: chatgpt-router session starts it with routing (relay, pill, app).
+# App open: a link or a file is handed to it, as the app's own entry does. The router's "session" must not run
+# while its app is open: it would start a second copy whose short-lived process replaces the note of the
+# session's process, and Apps requests would then go out without a sign-in.
+#
+# Two clicks in a row (the first start after an app update takes about a minute): the second waits for the
+# first and then hands over to the app that is open.
+
+router="$(dirname "$(readlink -f "$0")")/chatgpt-router"
+exec 9> "${XDG_RUNTIME_DIR:-/tmp}/chatgpt-icon.lock"
+flock 9
+if pgrep -x ChatGPT > /dev/null 2>&1; then
+    exec chatgpt "$@"
+fi
+note=$("$router" session 2>&1)
+code=$?
+[ "$code" -eq 0 ] || notify-send -u critical -a ChatGPT -i chatgpt "ChatGPT did not start through the router" "$note" 2>/dev/null
+exit "$code"
