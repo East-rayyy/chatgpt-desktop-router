@@ -101,7 +101,7 @@ def worker_reaches_relay(work):
     else:
         (home / 'auth.json').write_text(json.dumps({
         'auth_mode': 'chatgpt', 'OPENAI_API_KEY': None, 'last_refresh': datetime.now(timezone.utc).isoformat(),
-            'tokens': {'id_token': 'invented', 'access_token': token, 'refresh_token': 'invented',
+            'tokens': {'id_token': token, 'access_token': token, 'refresh_token': 'invented',
                        'account_id': 'acct-invented'}}))
     environment = dict(os.environ, CODEX_HOME=str(home), CODEX_CA_CERTIFICATE=str(bundle))
     environment.pop('CODEX_CLI_PATH', None)

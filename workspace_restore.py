@@ -51,6 +51,25 @@ def store():
     return collection
 
 
+def preview_file(url):
+    """Resolve only the user's loopback Python static server; never request the URL."""
+    from urllib.parse import unquote
+    v = urlsplit(url)
+    require(v.scheme=='http' and v.hostname in ('localhost','127.0.0.1') and v.port,
+            'Expected a local preview.')
+    owners = set(re.findall(r'pid=(\d+)',run('ss','-Hlnpt','sport','=',str(v.port))))
+    require(len(owners)==1,'Local preview server not uniquely identified.')
+    proc = Path('/proc')/owners.pop()
+    require(proc.stat().st_uid==os.getuid(),'Preview server owner changed.')
+    args = (proc/'cmdline').read_bytes().split(b'\0')
+    require(args[1:3]==[b'-m',b'http.server'] and not any(a.startswith((b'-d',b'--directory',b'--cgi')) for a in args[3:]),'Unknown preview server root.')
+    root = (proc/'cwd').resolve(strict=True)
+    path = (root/unquote(v.path).lstrip('/')).resolve(strict=True)
+    if path.is_dir():path=(path/'index.html').resolve(strict=True)
+    require(path.is_relative_to(root) and path.is_relative_to(Path.home()) and path.is_file(),'Local preview file unavailable.')
+    return str(path)
+
+
 def validate(rows):
     require(isinstance(rows, list) and 0 < len(rows) <= 16, 'Invalid saved workspace.')
     for row in rows:
@@ -66,7 +85,11 @@ def validate(rows):
                 require(v.scheme in ('http', 'https') and v.hostname and not v.username and not v.password
                         and not re.search(r'(?i)token|password|signature|secret|authorization|sessionid|code=|[\x00-\x20]', url),
                         'Unsupported or sensitive page address.')
-                require(not v.query or re.fullmatch(r'v=\d+', v.query), 'Unsupported page query.')
+                if 'preview_file' in item:
+                    require(v.scheme=='http' and v.hostname in ('localhost','127.0.0.1') and v.port
+                            and Path(item['preview_file']).is_relative_to(Path.home()),'Invalid local preview.')
+                require(not v.query or re.fullmatch(r'v=\d+', v.query) or ('preview_file' in item and
+                        re.fullmatch(r'(?:gallery|preview)=[a-zA-Z0-9_-]{1,16}',v.query)), 'Unsupported page query.')
                 require(not v.fragment or re.fullmatch(r'[\w.-]{1,16}', v.fragment), 'Unsupported page fragment.')
                 if v.scheme == 'http':
                     require(v.hostname in ('localhost','127.0.0.1') and v.port, 'Expected a local preview.')
@@ -193,9 +216,12 @@ def matches(f, row, name):
         return False
     if 'selected_y' not in row:
         return True
-    # An Electron document URI can keep its initial route after navigation.
-    return any(x.get_name()==name and abs(b.y-row['selected_y'])<=2 and x.get_attributes().get('current') in ('true','page')
-               for x,t,b in controls(f) if t=='push button' and b.x>=75)
+    # An Electron document URI can keep its initial route after navigation. With several chats of one
+    # name, the saved position tells them apart: the nearest entry of that name has to be the current
+    # one. Nearest, not the exact spot: a new app version may place the list a few pixels off.
+    entries = [(x,b.y) for x,t,b in controls(f) if t=='push button' and b.x>=75 and x.get_name()==name]
+    nearest = min(entries, key=lambda entry: abs(entry[1]-row['selected_y']), default=None)
+    return nearest is not None and nearest[0].get_attributes().get('current') in ('true','page')
 
 
 def link(row, url=None):
@@ -209,7 +235,13 @@ def open_chat(win,row,name,url=None):
     require(wait(lambda:matches(current(win),row,name),25), 'Could not confirm the requested chat.')
 
 
-def open_file(win,f,path):
+def opened(f,path,names):
+    """The preview is the selected tab under one of `names`, or the page shows the file itself."""
+    return (any(t.get_state_set().contains(A.StateType.SELECTED) and t.get_name() in names for t in tabs(f))
+            or page(f)==path.as_uri())
+
+
+def open_file(win,f,path,title=None):
     require(active(win), 'Codex focus lost.')
     run('xdotool','key','--window',str(win),'ctrl+p')
     def search():
@@ -230,7 +262,9 @@ def open_file(win,f,path):
     item = wait(result,6)
     require(item and active(win), 'No unambiguous file result.')
     click(item)
-    require(wait(lambda:any(t.get_name()==path.name for t in tabs(f)),8), 'Preview did not open.')
+    # A page preview is titled by the page, an image preview by its file name.
+    names = (path.name,) if not title else (path.name, title)
+    require(wait(lambda:opened(f,path,names),8), 'Preview did not open.')
 
 
 def resize(win,f,target):
@@ -240,7 +274,8 @@ def resize(win,f,target):
     geo = dict(line.split('=',1) for line in run('xdotool','getwindowgeometry','--shell',str(win)).splitlines() if '=' in line)
     start = divider()
     end = int(geo['X'])+int(geo['WIDTH'])-target+1
-    if start is None or abs(end-start)>350 or not active(win):return False
+    if (start is None or not active(win) or not 320 <= target <= int(geo['WIDTH'])-400
+            or not int(geo['X']) < start < int(geo['X'])+int(geo['WIDTH'])):return False
     if abs(end-start)>2:
         y = int(geo['Y'])+320
         run('xdotool','mousemove',str(start),str(y))
@@ -255,12 +290,23 @@ def resize(win,f,target):
     return bool(wait(lambda:abs((divider() or 0)-end)<=2,3))
 
 
+def served(item):
+    """A saved local page can be reopened by address only while its own server still serves that file.
+    Once that server is gone, the page's file is opened instead."""
+    try:
+        return urlsplit(item['url']).scheme=='http' and preview_file(item['url'])==item['preview_file']
+    except (SystemExit, OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def restore_tabs(win,row,name):
     f = foreground(win)
     if tabs(f):
         raise SystemExit('Existing tabs left untouched; review them manually.')
     for index,item in enumerate(row['tabs']):
         url = item.get('url')
+        if 'preview_file' in item and not served(item):
+            url = None
         if url and urlsplit(url).scheme=='http' and 'file' in item:
             # Never assume that a process reusing the old local port is the preview server.
             url = None
@@ -268,9 +314,9 @@ def restore_tabs(win,row,name):
             open_chat(win,row,name,url)
             require(wait(lambda:page(f)==url,15), 'Check browser sign-in or navigation.')
         else:
-            path = Path(item['file'])
+            path = Path(item.get('file') or item['preview_file'])
             require(path.is_file(), 'Chats restored, but a preview file is missing.')
-            open_file(win,f,path)
+            open_file(win,f,path,item.get('page_title'))
         require(len(tabs(f))==index+1, 'Unexpected tab count.')
         time.sleep(.5)
     i = row['selected']
@@ -301,7 +347,8 @@ def restore(rows):
     require(ws and len(ws)==1, 'Expected one new Codex window. Existing windows left alone.')
     names = titles(rows)
     win = next(iter(ws))
-    require(wait(lambda:any(menu(f,'File') for f in frames()),45),'Codex did not finish starting.')
+    require(wait(lambda:any(menu(f,'File') for f in frames()),45),
+            'Codex is open but its controls are not readable (still loading, or started without accessibility on).')
     mapped = []
     try:
         for i,(row,name) in enumerate(zip(rows,names)):
@@ -340,7 +387,14 @@ def main():
                 ts = tabs(hits[0])
                 require(len(ts)==len(row['tabs']) and ts[row['selected']].get_state_set().contains(A.StateType.SELECTED),'Tab state changed.')
                 for t,item in zip(ts,row['tabs']):
-                    if 'file' in item:require(t.get_name()==Path(item['file']).name,'File preview changed.')
+                    titled = {Path(item.get('file') or item['preview_file']).name}
+                    if item.get('page_title'):titled.add(item['page_title'])
+                    if 'file' in item:require(t.get_name() in titled,'File preview changed.')
+                    # A local page whose server has gone is shown as its file instead.
+                    if 'preview_file' in item:require(served(item) or t.get_name() in titled,'Local preview changed.')
+                chosen=row['tabs'][row['selected']]
+                if 'url' in chosen and 'file' not in chosen:
+                    require(page(hits[0])==chosen['url'] or not served(chosen),'Selected browser address changed.')
         require(sorted(windows().values())==sorted(r['workspace'] for r in rows),'Workspace layout changed.')
         print('Saved layout matches the open chats, file previews, tab selection and workspace counts.')
     elif mode=='launch':restore(rows)

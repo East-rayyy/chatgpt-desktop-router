@@ -16,6 +16,13 @@ flock 9
 if pgrep -x ChatGPT > /dev/null 2>&1; then
     exec chatgpt "$@" 9>&-
 fi
+# The workspace step reads the app through the accessibility API, and a recent app build exposes
+# itself that way only when told so as it starts: this variable is one half, the app argument
+# --force-renderer-accessibility in config.json "extra_args" is the other. Only a launch that
+# restores needs it.
+if [ "$#" -eq 0 ] && [ -f "${CHATGPT_ROUTER_HOME:-$HOME/.local/share/chatgpt-router}/restore-workspace" ]; then
+    export ACCESSIBILITY_ENABLED=1
+fi
 note=$("$router" session 9>&- 2>&1)
 code=$?
 # Keep the launch lock until the worker launcher has exec'd the desktop app.
