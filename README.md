@@ -77,6 +77,16 @@ started any other way, it runs on its own sign-in as usual. To make the app's ic
 `codex://` links. With the app closed the icon runs `chatgpt-router session`; with it open, the icon hands a
 link or file to the app as before.
 
+## Saved workspace on icon launch
+
+An optional X11 helper restores a **fixed snapshot**, not whatever was open at the last quit. It only runs on a cold icon launch with no arguments. Clicking the icon with the app running still hands off to the existing window. Direct `chatgpt-router session` starts do not run the helper.
+
+The helper needs `python3-gi`, `gir1.2-atspi-2.0`, `python3-secretstorage`, an unlocked login keyring, `wmctrl`, `xdotool` and `ss`. The keyring holds the ordered thread IDs, zero-based workspace numbers and any saved page and preview references. No layout is shipped. To save one, call `workspace_restore.save(rows)` locally with a list of dictionaries containing `thread` (local thread UUID) and `workspace`. The last window gets focus. Optional `tabs` entries use `file` for local preview paths or `url` for supported browser pages; supply a zero-based `selected` and a panel `width` in pixels. A local page with a file fallback opens the file, not a possibly unrelated service on a reused port. Only use non-sensitive page links: Codex receives them as command-line arguments. Do not put personal layouts in this repo.
+
+`/usr/bin/python3 -I -B workspace_restore.py check` checks a saved layout against open windows. Remove the `restore-workspace` marker under the state directory to disable restore. This leaves the keyring item intact.
+
+Thread links open chats; the File menu creates separate windows. Recovery uses file search and moves focus and the mouse, so leave input idle during startup. This depends on the English UI, display geometry, available workspaces, accessible controls and the local thread index. If a check fails, the app stays open and the layout may be partial. Unsaved page state, scroll position, logins and running servers are not restored.
+
 ## Everyday use
 
 ```sh

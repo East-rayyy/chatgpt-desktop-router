@@ -14,9 +14,15 @@ router="$(dirname "$(readlink -f "$0")")/chatgpt-router"
 exec 9> "${XDG_RUNTIME_DIR:-/tmp}/chatgpt-icon.lock"
 flock 9
 if pgrep -x ChatGPT > /dev/null 2>&1; then
-    exec chatgpt "$@"
+    exec chatgpt "$@" 9>&-
 fi
-note=$("$router" session 2>&1)
+note=$("$router" session 9>&- 2>&1)
 code=$?
+if [ "$code" -eq 0 ] && [ "$#" -eq 0 ] && [ -f "${CHATGPT_ROUTER_HOME:-$HOME/.local/share/chatgpt-router}/restore-workspace" ]; then
+    /usr/bin/python3 -I -B "${router%/*}/workspace_restore.py" launch 9>&- || {
+        notify-send -a ChatGPT 'Workspace restore incomplete' 'Codex is open. The saved layout is still in your keyring.' 2>/dev/null
+        exit 1
+    }
+fi
 [ "$code" -eq 0 ] || notify-send -u critical -a ChatGPT -i chatgpt "ChatGPT did not start through the router" "$note" 2>/dev/null
 exit "$code"
