@@ -72,7 +72,7 @@ def validate(rows):
                     require(v.hostname in ('localhost','127.0.0.1') and v.port, 'Expected a local preview.')
             if 'file' in item:
                 path = Path(item['file'])
-                require(path.is_absolute() and path.resolve().is_relative_to(Path.home()) and path.is_file()
+                require(path.is_absolute() and path.resolve().is_relative_to(Path.home())
                         and path.suffix.lower() in ('.png','.jpg','.jpeg','.html','.htm')
                         and not re.search(r'[\x00-\x1f]', path.name), 'Missing or invalid preview file.')
             require('file' in item or 'url' in item, 'Missing tab reference.')
@@ -268,7 +268,9 @@ def restore_tabs(win,row,name):
             open_chat(win,row,name,url)
             require(wait(lambda:page(f)==url,15), 'Check browser sign-in or navigation.')
         else:
-            open_file(win,f,Path(item['file']))
+            path = Path(item['file'])
+            require(path.is_file(), 'Chats restored, but a preview file is missing.')
+            open_file(win,f,path)
         require(len(tabs(f))==index+1, 'Unexpected tab count.')
         time.sleep(.5)
     i = row['selected']
@@ -278,7 +280,11 @@ def restore_tabs(win,row,name):
 
 
 def titles(rows):
-    db = sqlite3.connect((Path.home()/'.codex/state_5.sqlite').as_uri()+'?mode=ro',uri=True)
+    folder = Path.home()/'.codex'
+    candidates = [p for p in folder.glob('state_*.sqlite') if p.stem[6:].isdigit()]
+    require(candidates, 'No local thread database found.')
+    latest = max(candidates, key=lambda p:int(p.stem[6:]))
+    db = sqlite3.connect(latest.as_uri()+'?mode=ro',uri=True)
     try:
         names = []
         for row in rows:

@@ -21,7 +21,7 @@ class Icon(unittest.TestCase):
         self.env = dict(PATH=f'{tmp.name}:/usr/bin:/bin', HOME=tmp.name,
                         CHATGPT_ROUTER_HOME=tmp.name, XDG_RUNTIME_DIR=tmp.name)
         shutil.copy2(ROOT/'chatgpt-icon', self.dir/'chatgpt-icon')
-        for name, body in [('pgrep', 'test "$OPEN" = yes'),
+        for name, body in [('pgrep', 'test "$OPEN" = yes || test -s "$HOME/events"'),
                            ('chatgpt-router', 'echo "$1" >> "$HOME/events"; exit "${CODE:-0}"'),
                            ('chatgpt', 'echo "app $*" >> "$HOME/events"'),
                            ('notify-send', 'echo notified >> "$HOME/events"')]:
@@ -42,6 +42,9 @@ class Icon(unittest.TestCase):
 
     def test_disabled(self):
         self.assertEqual(self.launch(enabled=False), (0, ['session']))
+
+    def test_cold_link_skips_workspace(self):
+        self.assertEqual(self.launch('codex://threads/new'), (0, ['session','app codex://threads/new']))
 
     def test_handoff(self):
         self.assertEqual(self.launch('codex://threads/new', OPEN='yes'), (0, ['app codex://threads/new']))

@@ -18,6 +18,16 @@ if pgrep -x ChatGPT > /dev/null 2>&1; then
 fi
 note=$("$router" session 9>&- 2>&1)
 code=$?
+# Keep the launch lock until the worker launcher has exec'd the desktop app.
+if [ "$code" -eq 0 ] || [ "$code" -eq 3 ]; then
+    tries=0
+    until pgrep -x ChatGPT >/dev/null 2>&1; do
+        tries=$((tries+1))
+        [ "$tries" -lt 100 ] || { notify-send 'ChatGPT did not appear' 9>&-; exit 1; }
+        sleep .1
+    done
+    if [ "$#" -gt 0 ]; then chatgpt "$@" 9>&- || exit 1; fi
+fi
 if [ "$code" -eq 0 ] && [ "$#" -eq 0 ] && [ -f "${CHATGPT_ROUTER_HOME:-$HOME/.local/share/chatgpt-router}/restore-workspace" ]; then
     /usr/bin/python3 -I -B "${router%/*}/workspace_restore.py" launch 9>&- || {
         notify-send -a ChatGPT 'Workspace restore incomplete' 'Codex is open. The saved layout is still in your keyring.' 2>/dev/null
